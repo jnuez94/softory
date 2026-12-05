@@ -20,6 +20,13 @@ from .gate import spec_for as gate_spec
 from .work import Board, actor_of, queue
 
 
+def _claimable(board: Board, task_id: str) -> bool:
+    """Whether the tracker would take a claim: no active ``blocks`` dependency is unfinished."""
+    return not any(dep.get("dependency_type") == "blocks" and dep.get("status", "active") == "active"
+                   and board.by_id.get(dep["depends_on_task_id"], {}).get("status") != "done"
+                   for dep in board.show(task_id).get("dependencies") or [])
+
+
 def pending(project: Project, coord: Coordination, agent: str | None, since: str | None = None,
             retry_hours: float = 4.0, from_own_run: bool = False) -> dict[str, Any]:
     """Whether a role has anything to do.
@@ -50,7 +57,8 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     charter = charters.load(project)
     for task_id, passed in feasibility.released(board, charter).items():  # a pass releases held work: that's news
         touched[task_id] = max(touched.get(task_id, ""), passed)
-    for task_id, done in design.released(board, charter).items():  # so does a finished design
+    designed = design.released(board, charter)
+    for task_id, done in designed.items():  # so does a finished design
         touched[task_id] = max(touched.get(task_id, ""), done)
     freed_at = holds.released(project, coord)
     for task_id, freed in freed_at.items():  # and the owner's answer
@@ -118,6 +126,11 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
         "claimed work changed": work["claimed"],
         "assigned work changed": [t["id"] for t in work["assigned"] if t["status"] != "blocked"
                                   and t["id"] not in waits],
+        # The tracker leaves a unit blocked after its dependencies finish, and takes a claim from there. Once
+        # the design it waited for is in, nothing else would tell its builder.
+        "blocked ui work you can claim now: its design is in and its dependencies are done":
+            [i for i in sorted(designed) if board.by_id[i]["status"] == "blocked" and i not in waits
+             and i not in on_hold and agent in (board.by_id[i].get("assignees") or []) and _claimable(board, i)],
     }.items()}
     for why, ids in waiting.items():
         if changed(ids):

@@ -331,6 +331,39 @@ class DesignWorkflowTest(unittest.TestCase):
         self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design", refused.stderr)
         due = json.loads(softory(self.root, "queue", "--agent", "darwin").stdout)["design_targets_due"]
         self.assertEqual([r["id"] for r in due], [bug])  # and it is still on the designer's list
+        self.assertNotIn(bug, softory(self.root, "pending", "jade", check=False).stdout)
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
+                env={**os.environ, **start(self.root, "darwin")})
+        # The tracker still says blocked, so only softory can tell Jade the bug is hers to claim now.
+        softory(self.root, "end", "--actor", "jade", env=jade)
+        woken = json.loads(softory(self.root, "pending", "jade", check=False).stdout)
+        self.assertEqual([r["ids"] for r in woken["reasons"] if "you can claim now" in r["why"]], [[bug]], woken)
+        taken = softory(self.root, "coord", "task", "claim", bug, "--agent", "jade", "--if-revision", rev(bug),
+                        env={**os.environ, **start(self.root, "jade")}, check=False)
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+
+    def test_an_owner_target_that_cannot_be_filed_leaves_no_session_open(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner, records  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        with mock.patch.object(owner, "confirm_at_terminal"), \
+                mock.patch.object(records.shutil, "copy2", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                records.report(project, board, bug, note, "design", True, "owner")
+        sessions = coord(self.root, "session", "list", "--agent", "owner")["data"]
+        self.assertEqual(len(sessions), 1)  # it was opened after the yes
+        self.assertEqual([s["status"] for s in sessions if s["status"] == "active"], [])  # and closed
+        self.assertEqual(coord(self.root, "evidence", "list", "--task", bug)["data"], [])
 
     def test_verify_runs_the_detector_on_a_ui_units_own_files(self) -> None:
         fake_launcher(self.root)

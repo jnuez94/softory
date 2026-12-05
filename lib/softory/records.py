@@ -126,23 +126,23 @@ def report(project: Project, coord: Coordination, task_id: str, source: Path, ki
     if not re.fullmatch(r"[A-Za-z0-9._-]+", task_id):
         raise SoftoryError(f"{task_id} can't name a folder", "invalid_arguments")
     session = _designer_session(project, coord, task_id, kind, actor)  # refused before the file is moved
-    folder = evidence_folder(project, task_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    inside = source.is_relative_to(project.root.resolve())
-    tracked = inside and is_tracked(project.root, str(source.relative_to(project.root.resolve())))
-    filed = source.is_relative_to((project.state / "evidence").resolve())  # another unit's evidence: keep it
-    keep = keep or tracked or not inside or filed
-    if source.parent == folder.resolve():
-        target = source  # already filed: record it again, don't copy it over itself
-    else:
-        target = _reserve(folder, source.name)
-        if keep:  # never take a tracked file, one from outside the project, or one already filed
-            shutil.copy2(source, target)
+    try:  # everything after the session opened, so a file that can't be filed doesn't leave it open
+        folder = evidence_folder(project, task_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        inside = source.is_relative_to(project.root.resolve())
+        tracked = inside and is_tracked(project.root, str(source.relative_to(project.root.resolve())))
+        filed = source.is_relative_to((project.state / "evidence").resolve())  # another unit's evidence: keep it
+        keep = keep or tracked or not inside or filed
+        if source.parent == folder.resolve():
+            target = source  # already filed: record it again, don't copy it over itself
         else:
-            shutil.move(str(source), target)
-    uri = str(target.relative_to(project.root))
-    add = ["evidence", "add", "--task", task_id, "--uri", uri, "--type", kind, "--actor", actor]
-    try:
+            target = _reserve(folder, source.name)
+            if keep:  # never take a tracked file, one from outside the project, or one already filed
+                shutil.copy2(source, target)
+            else:
+                shutil.move(str(source), target)
+        uri = str(target.relative_to(project.root))
+        add = ["evidence", "add", "--task", task_id, "--uri", uri, "--type", kind, "--actor", actor]
         coord.run(*(["--session", session] if session else []), *add)
     finally:
         if session and actor == project.owner_id:  # opened for this one record
