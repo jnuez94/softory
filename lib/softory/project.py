@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -118,6 +119,7 @@ class Project:
                 "configuration_tampered",
             )
         text = json.dumps(settings, indent=2, sort_keys=True) + "\n"
+        self.finish_local()
         manifest = self.manifest()
         if "integrity" not in manifest:
             write_protected(self.local_path, text)
@@ -129,6 +131,20 @@ class Project:
         write_protected(self.local_path, text)
         manifest["integrity"]["local.json"] = fresh
         manifest.pop("integrity_next", None)
+        self.save_manifest(manifest)
+
+    def finish_local(self) -> None:
+        """Finish a ``save_local`` that stopped between its writes. If local.json is the file that was
+        coming, its hash becomes the recorded one, and the hash before it stops counting: left pending,
+        an older copy of local.json put back would still pass and silently take a grant away. If the file
+        was never written, the pending hash is dropped."""
+        manifest = self.manifest()
+        coming = (manifest.get("integrity_next") or {}).get("local.json")
+        if "integrity_next" not in manifest:
+            return
+        if coming and self.local_path.is_file() and file_hash(self.local_path) == coming:
+            manifest["integrity"]["local.json"] = coming
+        del manifest["integrity_next"]
         self.save_manifest(manifest)
 
     def manifest(self) -> dict[str, Any]:
@@ -205,8 +221,13 @@ def make_read_only(path: Path) -> None:
 
 
 def write_protected(path: Path, text: str) -> None:
-    """Rewrite a file softory keeps read-only, and make it read-only again."""
-    if path.exists():
-        path.chmod(path.stat().st_mode | stat.S_IWUSR)
-    path.write_text(text, encoding="utf-8")
-    make_read_only(path)
+    """Rewrite a file softory keeps read-only, and leave it read-only. The file is replaced whole: a
+    reader sees the old text or the new, and a write that stops leaves the old. The gate and every retry
+    read manifest.json, so half of one would block both."""
+    fresh = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fresh.write_text(text, encoding="utf-8")
+        make_read_only(fresh)
+        os.replace(fresh, path)
+    finally:
+        fresh.unlink(missing_ok=True)

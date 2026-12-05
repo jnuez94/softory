@@ -45,7 +45,7 @@ def held(board: Any, charter: dict[str, Any]) -> dict[str, str]:
         return {}
     waiting = {}
     for task in board.tasks:
-        if task["status"] != "todo" or not _builds_ui(task):
+        if not _builds_ui(task) or not _unstarted(board, task):
             continue
         designs = _story_designs(board, task)
         open_design = [d["id"] for d in designs if d["status"] != "done"]
@@ -108,6 +108,13 @@ def claim_refusal(board: Any, charter: dict[str, Any], task_id: str, agent: str)
     if not what or (what == TARGET and agent in designers(board.gates, task_id)):
         return None
     return f"{task_id} waits for {waits_for(what)}. Its builder claims it after that."
+
+
+def _unstarted(board: Any, task: dict[str, Any]) -> bool:
+    """Work nobody has begun: todo, or blocked without ever having been claimed. The tracker takes a
+    claim straight from blocked once the dependency finishes, so a unit filed with an open dependency
+    would otherwise skip the wait and leave the designer's list."""
+    return task["status"] == "todo" or (task["status"] == "blocked" and not board.claimed_before(task["id"]))
 
 
 def _builds_ui(task: dict[str, Any]) -> bool:
@@ -212,7 +219,7 @@ def released(board: Any, charter: dict[str, Any]) -> dict[str, str]:
         return {}
     found = {}
     for task in board.tasks:
-        if task["status"] != "todo" or not _builds_ui(task):
+        if not _builds_ui(task) or not _unstarted(board, task):
             continue
         designs = _story_designs(board, task)
         if designs and all(d["status"] == "done" for d in designs):

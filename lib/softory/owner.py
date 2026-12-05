@@ -322,6 +322,7 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
                 result.update(_apply_grant(project, coord, change, proposal["decision"]))
             else:
                 result.update(_apply_waiver(project, coord, change, proposal["decision"]))
+            project.finish_local()  # a grant an earlier run wrote without recording its hash is recorded now
         proposal.update(status=_SETTLED[stands], decided_at=_now())
         result["status"] = proposal["status"]
         if stands != ("rejected" if reject else "accepted"):

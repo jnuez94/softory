@@ -548,15 +548,25 @@ class WorkflowTest(unittest.TestCase):
             saved.append(manifest)
             Project.save_manifest(project, manifest)
 
+        before = project.local_path.read_text()
         with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
             with self.assertRaises(OSError):
                 owner.approve(project, board, ["PROP-4"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())
         self.assertEqual(len(local()["waivers"]), 2)  # written
         self.assertEqual(owner.proposals(project)[0]["id"], "PROP-4")  # and not yet settled
         self.assertEqual(project.integrity_changes(), [])
         self.assertEqual(owner.approve(project, board, ["PROP-4"], confirm=lambda _text: None)["status"], "approved")
         self.assertEqual([w["decision"] for w in local()["waivers"]], [third["decision"], fourth["decision"]])
+        self.assertNotIn("integrity_next", project.manifest())  # the retry recorded the hash
+        self.assertEqual(json.loads((project.bundle / "manifest.json").read_text()), project.manifest())  # whole, never half
+        self.assertEqual([f.name for f in project.bundle.glob(".*.tmp")], [])
+        after = project.local_path.read_text()
         project.local_path.chmod(0o644)
+        project.local_path.write_text(before)  # the copy from before the grant no longer passes
+        self.assertEqual(project.integrity_changes(), ["local.json"])
+        project.local_path.write_text(after)
+        self.assertEqual(project.integrity_changes(), [])
         project.local_path.write_text(project.local_path.read_text().replace("No test runner", "Any"))
         self.assertEqual(project.integrity_changes(), ["local.json"])  # a hand edit is still caught
 

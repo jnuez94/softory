@@ -311,15 +311,33 @@ def _refuse_claim_before_design(project: Project, coordination: Coordination, ar
     from .units import tags_of, lane_of  # noqa: PLC0415
     from .work import Board  # noqa: PLC0415
 
-    target = next((a for a in args[i + 2:] if not a.startswith("-")), None)
+    target = _claimed_task(args[i + 2:])
     agent = _option(args, "--agent")
     shown = coordination.call("task", "show", target) if target and agent else {}
     task = shown.get("data") if shown.get("ok") else None
-    if not task or task["status"] != "todo" or not ("ui" in tags_of(task) or lane_of(task) == "frontend"):
-        return
+    if not task or not ("ui" in tags_of(task) or lane_of(task) == "frontend"):
+        return  # a claim the CLI will refuse (no task, no agent) or one with no design to wait for
     why = design.claim_refusal(Board(project, coordination, reviews={}), charter.load(project), target, agent)
     if why:
         raise SoftoryError(why, "waits_for_design")
+
+
+#: The options of ``task claim`` that take a value, with the global ones. ``--no-assign`` takes none.
+_CLAIM_VALUES = {"--agent", "--if-revision", "--session", "--db"}
+
+
+def _claimed_task(rest: list[str]) -> str | None:
+    """The task a ``task claim`` names, read as the coordination CLI reads it: options may come before the
+    ID, and the value of one that takes a value is never the ID."""
+    j = 0
+    while j < len(rest):
+        token = rest[j]
+        if token == "--":
+            return rest[j + 1] if j + 1 < len(rest) else None
+        if not token.startswith("-"):
+            return token
+        j += 2 if token in _CLAIM_VALUES else 1
+    return None
 
 
 def _option(args: list[str], name: str) -> str | None:
