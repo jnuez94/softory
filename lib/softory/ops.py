@@ -171,9 +171,6 @@ def coord(project: Project, args: list[str]) -> int:
     binary = str(project.coordination_bin)
     _refuse_bare_handoff(project, Coordination(binary, project.root), args)
     _refuse_wrong_record(project, args)
-    # A forwarded command runs in the database it names (--db, or COORDINATION_DB), so the check reads that one.
-    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
-    _refuse_claim_before_design(project, Coordination(binary, project.root, db=chosen), args)
     prose.check(prose.values(args), project.role_ids())
     if "--session" not in args and not os.environ.get("COORDINATION_SESSION"):
         role = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)
@@ -181,6 +178,11 @@ def coord(project: Project, args: list[str]) -> int:
         if found:
             args = ["--session", found, *args]
     args = _without_refused_actor(binary, args)
+    # Checked on the arguments the tracker will get: softory's own --actor is gone by now, so its value can't
+    # be read as the task. The command runs in the database it names (--db, or COORDINATION_DB), so the
+    # check reads that one.
+    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
+    _refuse_claim_before_design(project, Coordination(binary, project.root, db=chosen), args)
     also = _stack_siblings(project, Coordination(binary, project.root), args)
     done = _run(binary, args)
     sys.stdout.write(done.stdout)

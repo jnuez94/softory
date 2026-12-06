@@ -229,17 +229,20 @@ def lapse_finished(project: Project, coord: Coordination) -> list[str]:
         try:
             if not _finished(coord, seen):
                 continue
-            stands = _settle(coord, project.owner_id, seen, "superseded", f"{', '.join(_units(seen))} finished "
-                             f"before the owner decided {seen['id']}, so softory closed it")
-            if stands == "accepted" and not _granted(project, seen):
-                stands = _retire(coord, project.owner_id, seen)  # an approval that didn't finish, for done work
-            marked = False
+            # Under the lock softory approve holds from its decision to its grant. Without it, an approval
+            # that has recorded accepted and is about to write the grant looks like one that stopped there,
+            # and its decision would be superseded while the grant still lands.
+            stands = None
             with _editing_proposals(project) as rows:
-                for row in rows:
-                    if row["id"] == seen["id"] and row["status"] == "open":
-                        row.update(status=_SETTLED.get(stands, "lapsed"), decided_at=_now())
-                        marked = True
-            lapsed += [seen["id"]] if marked and stands == "superseded" else []  # counted once it is saved
+                row = next((r for r in rows if r["id"] == seen["id"] and r["status"] == "open"), None)
+                if row is None:
+                    continue  # settled while this run waited for the lock
+                stands = _settle(coord, project.owner_id, row, "superseded", f"{', '.join(_units(row))} finished "
+                                 f"before the owner decided {row['id']}, so softory closed it")
+                if stands == "accepted" and not _granted(project, row):
+                    stands = _retire(coord, project.owner_id, row)  # an approval that stopped, for done work
+                row.update(status=_SETTLED.get(stands, "lapsed"), decided_at=_now())
+            lapsed += [seen["id"]] if stands == "superseded" else []  # counted once it is saved
         except (SoftoryError, OSError, ValueError):
             continue  # the tracker or the state folder refused: the proposal stays open for the next run
     return lapsed

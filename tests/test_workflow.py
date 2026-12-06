@@ -600,6 +600,39 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed", "lapsed"])
         self.assertFalse(local().get("waivers"))
 
+    def test_cleanup_waits_for_an_approval_that_is_between_its_decision_and_its_grant(self) -> None:
+        import threading  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        asked = json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",
+                                   "--why", "Gold is away", "--actor", "jade").stdout)
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        write_the_grant, cleaned = owner._apply_waiver, []
+        cleanup = threading.Thread(target=lambda: cleaned.append(owner.lapse_finished(project, board)))
+
+        def paused(*args: object) -> dict:
+            # The tracker holds accepted and the grant isn't written. The work finishes and the digest runs.
+            softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+            cleanup.start()
+            cleanup.join(timeout=3)
+            self.assertTrue(cleanup.is_alive())  # it waits for the approval instead of calling it abandoned
+            return write_the_grant(*args)
+
+        with mock.patch.object(owner, "_apply_waiver", side_effect=paused):
+            done = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        cleanup.join(timeout=30)
+        self.assertEqual((done["status"], cleaned), ("approved", [[]]))
+        self.assertEqual(coord(self.root, "decision", "show", asked["decision"])["data"]["status"], "accepted")
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["approved"])
+        self.assertEqual([w["decision"] for w in json.loads(project.local_path.read_text())["waivers"]],
+                         [asked["decision"]])
+
     def test_rules_are_read_only_and_checked(self) -> None:
         gate_file = self.root / ".agents/softory/factory/governance/gates.json"
         self.assertFalse(gate_file.stat().st_mode & stat.S_IWUSR)

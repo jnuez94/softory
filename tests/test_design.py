@@ -271,7 +271,9 @@ class DesignWorkflowTest(unittest.TestCase):
         self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design")
         revision = str(coord(self.root, "task", "show", bug)["data"]["revision"])
         for order in ((bug, "--agent", "jade", "--if-revision", revision),  # both orders the CLI takes
-                      ("--agent", "jade", "--if-revision", revision, "--no-assign", bug)):
+                      ("--agent", "jade", "--if-revision", revision, "--no-assign", bug),
+                      # softory's own --actor, which it drops before the tracker sees the claim
+                      ("--actor", "jade", bug, "--agent", "jade", "--if-revision", revision)):
             refused = softory(self.root, "coord", "task", "claim", *order,
                               env={**os.environ, **start(self.root, "jade")}, check=False)
             self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design", order)
@@ -350,25 +352,35 @@ class DesignWorkflowTest(unittest.TestCase):
         new = lambda title, *more: json.loads(softory(  # noqa: E731
             self.root, "new", "bug", "--title", title, "--lane", "frontend", "--type", "visual", "--actor", "quinn",
             *more).stdout)["id"]
-        first, bug = new("Tokens are missing"), new("Save button is cut off", "--tags", "ui")
-        coord(self.root, "dependency", "add", "--task", bug, "--depends-on", first, "--actor", "quinn",
-              "--type", "blocks", "--rationale", "needs the tokens")
         rev = lambda i: str(coord(self.root, "task", "show", i)["data"]["revision"])  # noqa: E731
-        coord(self.root, "task", "status", bug, "blocked", "--actor", "quinn", "--if-revision", rev(bug))
         note = self.root / "target.md"
         note.write_text("Keep the full label.\n")
-        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
-                env={**os.environ, **start(self.root, "darwin")})
-        claimable = lambda since: [r["ids"] for r in json.loads(softory(  # noqa: E731
-            self.root, "pending", "jade", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
-            if "you can claim now" in r["why"]]
-        self.assertEqual(claimable("2000-01-01T00:00:00+00:00"), [])  # the design is in; the dependency is not done
-        time.sleep(1.1)  # records are stamped to the second
-        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Jade runs for other work about now
-        time.sleep(1.1)
-        softory(self.root, "drop", first, "--reason", "Not needed after all", "--actor", "quinn",
-                env={**os.environ, **start(self.root, "quinn")})
-        self.assertEqual(claimable(ran), [[bug]])  # nothing on the bug changed, and she is still woken
+        quinn = {**os.environ, **start(self.root, "quinn")}
+        ways = {
+            "the dependency finishes": lambda first, bug: softory(
+                self.root, "drop", first, "--reason", "Not needed after all", "--actor", "quinn", env=quinn),
+            # Resolving the link by hand stamps neither task: only the tracker's audit log has the time.
+            "the blocking link is resolved": lambda first, bug: coord(
+                self.root, "dependency", "resolve", "--task", bug, "--depends-on", first, "--type", "blocks",
+                "--actor", "quinn"),
+        }
+        for way, unblock in ways.items():
+            with self.subTest(way):
+                first, bug = new("Tokens are missing"), new("Save button is cut off", "--tags", "ui")
+                coord(self.root, "dependency", "add", "--task", bug, "--depends-on", first, "--actor", "quinn",
+                      "--type", "blocks", "--rationale", "needs the tokens")
+                coord(self.root, "task", "status", bug, "blocked", "--actor", "quinn", "--if-revision", rev(bug))
+                softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
+                        env={**os.environ, **start(self.root, "darwin")})
+                claimable = lambda since: [i for r in json.loads(softory(  # noqa: E731
+                    self.root, "pending", "jade", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+                    if "you can claim now" in r["why"] for i in r["ids"]]
+                self.assertNotIn(bug, claimable("2000-01-01T00:00:00+00:00"))  # designed, and still blocked
+                time.sleep(1.1)  # records are stamped to the second
+                ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Jade runs for other work about now
+                time.sleep(1.1)
+                unblock(first, bug)
+                self.assertEqual(claimable(ran), [bug])  # nothing on the bug changed, and she is still woken
 
     def test_a_claim_is_checked_in_the_database_it_names(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

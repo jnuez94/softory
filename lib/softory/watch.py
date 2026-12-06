@@ -28,11 +28,21 @@ def _claimable(board: Board, task_id: str) -> bool:
 
 
 def _dependencies_done(board: Board, task_id: str) -> list[str]:
-    """When each finished ``blocks`` dependency of the unit last changed, which is when it finished or later."""
-    return [str(board.by_id[dep["depends_on_task_id"]].get("updated_at") or "")
-            for dep in board.show(task_id).get("dependencies") or []
-            if dep.get("dependency_type") == "blocks" and dep.get("status", "active") == "active"
-            and board.by_id.get(dep["depends_on_task_id"], {}).get("status") == "done"]
+    """When each ``blocks`` dependency of the unit stopped blocking it: when a finished one last changed
+    (its finish, or later), and when a link was resolved by hand. Resolving a link stamps neither task, so
+    that time is read from the tracker's audit log."""
+    found = []
+    for dep in board.show(task_id).get("dependencies") or []:
+        if dep.get("dependency_type") != "blocks":
+            continue
+        other = dep["depends_on_task_id"]
+        if dep.get("status", "active") != "active":
+            rows = board.coord.call("audit", "list", "--object-type", "dependency", "--action", "resolve",
+                                    "--object-id", f"{task_id}:{other}:blocks")
+            found += [str(r.get("created_at") or "") for r in (rows.get("data") or []) if rows.get("ok")]
+        elif board.by_id.get(other, {}).get("status") == "done":
+            found.append(str(board.by_id[other].get("updated_at") or ""))
+    return found
 
 
 def pending(project: Project, coord: Coordination, agent: str | None, since: str | None = None,
