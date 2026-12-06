@@ -190,6 +190,20 @@ def _settle(coord: Coordination, owner: str, proposal: dict[str, Any], to: str, 
     return to
 
 
+def _retire(coord: Coordination, owner: str, proposal: dict[str, Any]) -> str:
+    """Close an approval that recorded ``accepted`` and never wrote its grant, now that the work it was for
+    is done: the decision becomes ``superseded`` and nothing is granted. Left open, a later ``softory
+    approve`` would install a waiver or stand-in for work that no longer needs one."""
+    try:
+        coord.run("decision", "status", proposal["decision"], "superseded", "--actor", owner, "--if-status", "accepted",
+                  "--note", f"{', '.join(_units(proposal))} finished before the grant for {proposal['id']} was "
+                            "written, so softory closed it with nothing granted")
+    except SoftoryError:
+        if coord.run("decision", "show", proposal["decision"])["status"] != "superseded":
+            raise
+    return "superseded"
+
+
 def _granted(project: Project, proposal: dict[str, Any]) -> bool:
     """Whether local.json already holds what the proposal asks for, under the proposal's decision."""
     key = "stand_ins" if proposal["kind"] == "standin" else "waivers"
@@ -218,7 +232,7 @@ def lapse_finished(project: Project, coord: Coordination) -> list[str]:
             stands = _settle(coord, project.owner_id, seen, "superseded", f"{', '.join(_units(seen))} finished "
                              f"before the owner decided {seen['id']}, so softory closed it")
             if stands == "accepted" and not _granted(project, seen):
-                continue  # an approval that didn't finish: softory approve completes it
+                stands = _retire(coord, project.owner_id, seen)  # an approval that didn't finish, for done work
             marked = False
             with _editing_proposals(project) as rows:
                 for row in rows:
@@ -310,6 +324,8 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
             wanted = "superseded"
             note = f"{', '.join(_units(proposal))} finished before the owner decided {proposal_id}, so softory closed it"
         stands = _settle(coord, owner, proposal, wanted, note)
+        if stands == "accepted" and wanted == "superseded" and not _granted(project, proposal):
+            stands = _retire(coord, owner, proposal)  # an earlier approval got as far as the decision only
         if stands == "accepted" and reject and not _granted(project, proposal):
             # An approval recorded its decision and failed before the grant. Marking the proposal now would
             # take it off the open list with nothing granted and no way back.

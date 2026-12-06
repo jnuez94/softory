@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from datetime import datetime, timezone
 import os
 import stat
 import sys
@@ -343,6 +345,52 @@ class DesignWorkflowTest(unittest.TestCase):
         taken = softory(self.root, "coord", "task", "claim", bug, "--agent", "jade", "--if-revision", rev(bug),
                         env={**os.environ, **start(self.root, "jade")}, check=False)
         self.assertEqual(taken.returncode, 0, taken.stderr)
+
+    def test_the_last_dependency_finishing_after_the_design_wakes_the_builder(self) -> None:
+        new = lambda title, *more: json.loads(softory(  # noqa: E731
+            self.root, "new", "bug", "--title", title, "--lane", "frontend", "--type", "visual", "--actor", "quinn",
+            *more).stdout)["id"]
+        first, bug = new("Tokens are missing"), new("Save button is cut off", "--tags", "ui")
+        coord(self.root, "dependency", "add", "--task", bug, "--depends-on", first, "--actor", "quinn",
+              "--type", "blocks", "--rationale", "needs the tokens")
+        rev = lambda i: str(coord(self.root, "task", "show", i)["data"]["revision"])  # noqa: E731
+        coord(self.root, "task", "status", bug, "blocked", "--actor", "quinn", "--if-revision", rev(bug))
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
+                env={**os.environ, **start(self.root, "darwin")})
+        claimable = lambda since: [r["ids"] for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", "jade", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+            if "you can claim now" in r["why"]]
+        self.assertEqual(claimable("2000-01-01T00:00:00+00:00"), [])  # the design is in; the dependency is not done
+        time.sleep(1.1)  # records are stamped to the second
+        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Jade runs for other work about now
+        time.sleep(1.1)
+        softory(self.root, "drop", first, "--reason", "Not needed after all", "--actor", "quinn",
+                env={**os.environ, **start(self.root, "quinn")})
+        self.assertEqual(claimable(ran), [[bug]])  # nothing on the bug changed, and she is still woken
+
+    def test_a_claim_is_checked_in_the_database_it_names(self) -> None:
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        database = str(self.root / ".coordination/coordination.sqlite3")
+        self.assertTrue(Path(database).is_file())
+        jade = {**os.environ, **start(self.root, "jade")}
+        revision = str(coord(self.root, "task", "show", bug)["data"]["revision"])
+        claim = ("task", "claim", bug, "--agent", "jade", "--if-revision", revision)
+        for args, env in ((("--db", database, *claim), jade), (claim, {**jade, "COORDINATION_DB": database})):
+            refused = softory(self.root, "coord", *args, env=env, check=False)
+            self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design", args)
+        # Another database with a task of the same ID that waits for nothing: softory doesn't answer for this one.
+        other, _root = git_project()
+        self.addCleanup(other.cleanup)
+        install(_root)
+        softory(_root, "new", "bug", "--title", "Unrelated", "--lane", "backend", "--type", "functional",
+                "--actor", "quinn")
+        elsewhere = str(_root / ".coordination/coordination.sqlite3")
+        passed = softory(self.root, "coord", "--db", elsewhere, *claim, env=jade, check=False)
+        self.assertNotIn("waits_for_design", passed.stderr)
+        self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "todo")
 
     def test_an_owner_target_that_cannot_be_filed_leaves_no_session_open(self) -> None:
         from unittest import mock  # noqa: PLC0415

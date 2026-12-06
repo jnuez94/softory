@@ -27,6 +27,14 @@ def _claimable(board: Board, task_id: str) -> bool:
                    for dep in board.show(task_id).get("dependencies") or [])
 
 
+def _dependencies_done(board: Board, task_id: str) -> list[str]:
+    """When each finished ``blocks`` dependency of the unit last changed, which is when it finished or later."""
+    return [str(board.by_id[dep["depends_on_task_id"]].get("updated_at") or "")
+            for dep in board.show(task_id).get("dependencies") or []
+            if dep.get("dependency_type") == "blocks" and dep.get("status", "active") == "active"
+            and board.by_id.get(dep["depends_on_task_id"], {}).get("status") == "done"]
+
+
 def pending(project: Project, coord: Coordination, agent: str | None, since: str | None = None,
             retry_hours: float = 4.0, from_own_run: bool = False) -> dict[str, Any]:
     """Whether a role has anything to do.
@@ -60,6 +68,11 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     designed = design.released(board, charter)
     for task_id, done in designed.items():  # so does a finished design
         touched[task_id] = max(touched.get(task_id, ""), done)
+    for task_id in designed:
+        # A blocked unit becomes claimable when its last dependency finishes, which changes nothing on the
+        # unit itself: the dependency's own finish is the news, whichever of the two came last.
+        if board.by_id[task_id]["status"] == "blocked":
+            touched[task_id] = max([touched.get(task_id, ""), *_dependencies_done(board, task_id)])
     freed_at = holds.released(project, coord)
     for task_id, freed in freed_at.items():  # and the owner's answer
         if task_id in touched:

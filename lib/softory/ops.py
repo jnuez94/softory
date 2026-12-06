@@ -171,7 +171,9 @@ def coord(project: Project, args: list[str]) -> int:
     binary = str(project.coordination_bin)
     _refuse_bare_handoff(project, Coordination(binary, project.root), args)
     _refuse_wrong_record(project, args)
-    _refuse_claim_before_design(project, Coordination(binary, project.root), args)
+    # A forwarded command runs in the database it names (--db, or COORDINATION_DB), so the check reads that one.
+    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
+    _refuse_claim_before_design(project, Coordination(binary, project.root, db=chosen), args)
     prose.check(prose.values(args), project.role_ids())
     if "--session" not in args and not os.environ.get("COORDINATION_SESSION"):
         role = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)

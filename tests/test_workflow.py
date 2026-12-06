@@ -570,6 +570,36 @@ class WorkflowTest(unittest.TestCase):
         project.local_path.write_text(project.local_path.read_text().replace("No test runner", "Any"))
         self.assertEqual(project.integrity_changes(), ["local.json"])  # a hand edit is still caught
 
+    def test_a_half_finished_approval_is_retired_when_its_work_finishes(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        local = lambda: json.loads(project.local_path.read_text()) if project.local_path.is_file() else {}  # noqa: E731
+        status = lambda asked: coord(self.root, "decision", "show", asked["decision"])["data"]["status"]  # noqa: E731
+        ask = lambda who: json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",  # noqa: E731
+                                             "--why", "Gold is away", "--actor", who).stdout)
+        first, second = ask("jade"), ask("quinn")
+        with mock.patch.object(owner, "_apply_waiver", side_effect=owner.SoftoryError("disk full", "io")):
+            for proposal in ("PROP-1", "PROP-2"):  # the tracker took the yes; the grant was never written
+                with self.assertRaises(owner.SoftoryError):
+                    owner.approve(project, board, [proposal], confirm=lambda _text: None)
+        self.assertEqual([status(first), status(second)], ["accepted", "accepted"])
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        # The owner runs approve again, as the first failure told them to: the work is done, so nothing is granted.
+        retried = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertEqual(retried["status"], "lapsed")
+        self.assertIn("nothing to grant", retried["note"])
+        self.assertEqual(owner.lapse_finished(project, board), ["PROP-2"])  # and the cleanup does the same unasked
+        self.assertEqual([status(first), status(second)], ["superseded", "superseded"])
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed", "lapsed"])
+        self.assertFalse(local().get("waivers"))
+
     def test_rules_are_read_only_and_checked(self) -> None:
         gate_file = self.root / ".agents/softory/factory/governance/gates.json"
         self.assertFalse(gate_file.stat().st_mode & stat.S_IWUSR)
