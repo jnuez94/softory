@@ -556,7 +556,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(local()["waivers"]), 2)  # written
         self.assertEqual(owner.proposals(project)[0]["id"], "PROP-4")  # and not yet settled
         self.assertEqual(project.integrity_changes(), [])
-        self.assertEqual(owner.approve(project, board, ["PROP-4"], confirm=lambda _text: None)["status"], "approved")
+        # Rejecting it now settles it as approved too, since the grant is written. It records the hash first.
+        late = owner.approve(project, board, ["PROP-4"], reject=True, confirm=lambda _text: None)
+        self.assertEqual((late["status"], "already stood as accepted" in late["note"]), ("approved", True))
         self.assertEqual([w["decision"] for w in local()["waivers"]], [third["decision"], fourth["decision"]])
         self.assertNotIn("integrity_next", project.manifest())  # the retry recorded the hash
         self.assertEqual(json.loads((project.bundle / "manifest.json").read_text()), project.manifest())  # whole, never half
@@ -599,6 +601,40 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([status(first), status(second)], ["superseded", "superseded"])
         self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed", "lapsed"])
         self.assertFalse(local().get("waivers"))
+
+    def test_cleanup_finishes_a_grant_that_stopped_before_its_hash(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        saved = []
+
+        def stop_before_the_hash(manifest: dict) -> None:
+            if saved:
+                raise OSError("stopped before the hash was recorded")
+            saved.append(manifest)
+            Project.save_manifest(project, manifest)
+
+        before = project.local_path.read_text() if project.local_path.is_file() else "{}"
+        with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
+            with self.assertRaises(OSError):
+                owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())  # local.json holds the waiver; its hash isn't recorded
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        owner.lapse_finished(project, board)  # the work is done, so the cleanup settles the proposal
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["approved"])
+        self.assertNotIn("integrity_next", project.manifest())  # and it recorded the hash first
+        self.assertEqual(project.integrity_changes(), [])
+        project.local_path.chmod(0o644)
+        project.local_path.write_text(before)  # the copy from before the grant no longer passes
+        self.assertEqual(project.integrity_changes(), ["local.json"])
 
     def test_cleanup_waits_for_an_approval_that_is_between_its_decision_and_its_grant(self) -> None:
         import threading  # noqa: PLC0415

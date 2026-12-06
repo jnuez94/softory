@@ -241,6 +241,8 @@ def lapse_finished(project: Project, coord: Coordination) -> list[str]:
                                  f"before the owner decided {row['id']}, so softory closed it")
                 if stands == "accepted" and not _granted(project, row):
                     stands = _retire(coord, project.owner_id, row)  # an approval that stopped, for done work
+                if stands == "accepted":
+                    project.finish_local()  # granted, hash not yet recorded: record it before it leaves the list
                 row.update(status=_SETTLED.get(stands, "lapsed"), decided_at=_now())
             lapsed += [seen["id"]] if stands == "superseded" else []  # counted once it is saved
         except (SoftoryError, OSError, ValueError):
@@ -341,7 +343,10 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
                 result.update(_apply_grant(project, coord, change, proposal["decision"]))
             else:
                 result.update(_apply_waiver(project, coord, change, proposal["decision"]))
-            project.finish_local()  # a grant an earlier run wrote without recording its hash is recorded now
+        if stands == "accepted":
+            # Whichever way the proposal is settled as approved, approve or reject: a grant an earlier run
+            # wrote without recording its hash is recorded first, so the settings from before it stop passing.
+            project.finish_local()
         proposal.update(status=_SETTLED[stands], decided_at=_now())
         result["status"] = proposal["status"]
         if stands != ("rejected" if reject else "accepted"):

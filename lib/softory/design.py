@@ -73,9 +73,7 @@ def targets_due_since(board: Any, charter: dict[str, Any]) -> dict[str, str]:
     The drop stamps the design task, not the build tasks, and it is what puts them on the designer's list."""
     found = {}
     for task_id, what in held(board, charter).items():
-        story = parent_of(board.show(task_id)) if what == TARGET else None
-        dropped = [str(d.get("updated_at") or "") for d in board.children.get(story, [])
-                   if lane_of(d) == "design" and resolution_of(d)] if story else []
+        dropped = _dropped_designs_at(board, board.show(task_id)) if what == TARGET else []
         if dropped:
             found[task_id] = max(dropped)
     return found
@@ -140,6 +138,13 @@ def _story_designs(board: Any, task: dict[str, Any]) -> list[dict[str, Any]]:
     story = parent_of(task)
     return [d for d in board.children.get(story, []) if lane_of(d) == "design"
             and unit_of(d, board.gates) == "task" and not resolution_of(d)] if story else []
+
+
+def _dropped_designs_at(board: Any, task: dict[str, Any]) -> list[str]:
+    """When each design task of the unit's story was dropped (its last change, which the drop is)."""
+    story = parent_of(task)
+    return [str(d.get("updated_at") or "") for d in board.children.get(story, [])
+            if lane_of(d) == "design" and unit_of(d, board.gates) == "task" and resolution_of(d)] if story else []
 
 
 def _needs_target(board: Any, task: dict[str, Any]) -> bool:
@@ -235,10 +240,13 @@ def released(board: Any, charter: dict[str, Any]) -> dict[str, str]:
         if not _builds_ui(task) or not _unstarted(board, task):
             continue
         designs = _story_designs(board, task)
+        # Dropping a design task can be what ends the wait: the story's other design was done long ago, or
+        # the unit already had its target. The drop stamps only the dropped task, so its time counts here.
+        dropped = _dropped_designs_at(board, task)
         if designs and all(d["status"] == "done" for d in designs):
-            found[task["id"]] = max(str(d.get("updated_at") or "") for d in designs)
+            found[task["id"]] = max([*(str(d.get("updated_at") or "") for d in designs), *dropped])
         elif not designs and _needs_target(board, task):
             at = target_of(board, task)
             if at:
-                found[task["id"]] = at
+                found[task["id"]] = max([at, *dropped])
     return found

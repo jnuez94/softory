@@ -149,6 +149,27 @@ class DesignUnitTest(unittest.TestCase):
         self.assertIn("waits for the designer's target", design.claim_refusal(board, CHARTER, "BUG-1", "jade"))
         self.assertIsNone(design.claim_refusal(board, CHARTER, "BUG-1", "darwin"))  # his build is the design
 
+    def test_a_drop_that_ends_the_wait_is_the_release(self) -> None:
+        target = {"id": 7, "evidence_type": "design", "uri": "x.md", "added_by": "darwin",
+                  "created_at": "2026-11-05T09:00:00Z"}
+        tasks = [
+            unit("STORY-1", "todo", "unit:story"),
+            {**unit("TASK-1", "done", "unit:task,parent:STORY-1,lane:design"), "updated_at": "2026-11-06T10:00:00Z"},
+            {**unit("TASK-2", "in_progress", "unit:task,parent:STORY-1,lane:design"), "updated_at": "2026-11-07T10:00:00Z"},
+            unit("TASK-3", "todo", "unit:task,parent:STORY-1,lane:frontend,ui"),
+            unit("STORY-4", "todo", "unit:story"),
+            {**unit("TASK-5", "in_progress", "unit:task,parent:STORY-4,lane:design"), "updated_at": "2026-11-07T10:00:00Z"},
+            {**unit("TASK-6", "todo", "unit:task,parent:STORY-4,lane:frontend,ui"), "evidence": [target]},
+            unit("TASK-7", "todo", "unit:task,parent:STORY-4,lane:frontend,ui"),  # no target: the drop frees nothing
+        ]
+        self.assertEqual(design.released(Board(tasks), CHARTER), {})
+        for dropped in (tasks[2], tasks[5]):
+            dropped.update(status="done", tags=dropped["tags"] + ",resolution:wont-do", updated_at="2026-11-09T12:00:00Z")
+        board = Board(tasks)
+        self.assertEqual(design.held(board, CHARTER), {"TASK-7": design.TARGET})
+        self.assertEqual(design.released(board, CHARTER),
+                         {"TASK-3": "2026-11-09T12:00:00Z", "TASK-6": "2026-11-09T12:00:00Z"})  # the drop, not before
+
     def test_a_dropped_design_task_designed_nothing(self) -> None:
         tasks = [
             unit("STORY-1", "todo", "unit:story"),
@@ -429,6 +450,34 @@ class DesignWorkflowTest(unittest.TestCase):
         softory(self.root, "drop", self.design_task, "--reason", "The story reuses the existing screen",
                 "--actor", "quinn", env={**os.environ, **start(self.root, "quinn")})
         self.assertEqual(due(ran), [self.task])  # the drop stamped the design task only, and he is still woken
+
+    def test_dropping_a_design_that_was_the_last_wait_wakes_the_builder(self) -> None:
+        # The story has a finished design and a second one still open; the build task waits for the second.
+        rev = lambda i: str(coord(self.root, "task", "show", i)["data"]["revision"])  # noqa: E731
+        second = json.loads(softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "design",
+                                    "--title", "Empty state", "--actor", "quinn").stdout)["id"]
+        # Stand-in for a finished design: close it, then take off the mark that says it was dropped.
+        softory(self.root, "drop", self.design_task, "--reason", "stand-in for a finished design", "--actor", "quinn",
+                env={**os.environ, **start(self.root, "quinn")})
+        tags = coord(self.root, "task", "show", self.design_task)["data"]["tags"]
+        coord(self.root, "task", "update", self.design_task, "--actor", "quinn", "--if-revision", rev(self.design_task),
+              "--tags", ",".join(t for t in tags.split(",") if not t.startswith("resolution:")))
+        self.assertNotIn("resolution:", coord(self.root, "task", "show", self.design_task)["data"]["tags"])
+        self.assertEqual(coord(self.root, "task", "show", self.design_task)["data"]["status"], "done")
+        softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")  # the plan gained a task
+        woken = lambda since: [i for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", "jade", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+            if r["why"] == "assigned work changed" for i in r["ids"]]
+        queue = json.loads(softory(self.root, "queue", "--agent", "jade").stdout)
+        self.assertEqual(next(r for r in queue["assigned"] if r["id"] == self.task)["waits_for"],
+                         f"its story's design, {second}")
+        time.sleep(1.1)  # records are stamped to the second
+        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Jade ran while the wait was on
+        time.sleep(1.1)
+        self.assertEqual(woken(ran), [])
+        softory(self.root, "drop", second, "--reason", "The empty state reuses the list", "--actor", "quinn",
+                env={**os.environ, **start(self.root, "quinn")})
+        self.assertEqual(woken(ran), [self.task])  # the finished design is older than her run; the drop is not
 
     def test_a_claim_is_checked_in_the_database_it_names(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
