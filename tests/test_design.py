@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -381,6 +382,53 @@ class DesignWorkflowTest(unittest.TestCase):
                 time.sleep(1.1)
                 unblock(first, bug)
                 self.assertEqual(claimable(ran), [bug])  # nothing on the bug changed, and she is still woken
+
+    def test_a_claim_from_the_tracker_console_gets_the_same_check(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import ops  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        project = Project(self.root)
+        with mock.patch.object(ops.os, "execvpe") as started, mock.patch.object(ops.os, "chdir"):
+            ops.tracker(project, [])  # what softory tracker hands the console as its coordination CLI
+        env = started.call_args.args[2]
+        cli = Path(env["COORDINATION_BIN"])
+        self.assertEqual((cli.name, env["SOFTORY_COORDINATION_BIN"]), ("softory-coordination", str(project.coordination_bin)))
+        self.assertEqual(cli.parent.resolve(), (self.root / ".agents/softory/bin").resolve())  # the installed one
+        session = start(self.root, "jade")["COORDINATION_SESSION"]
+        console = lambda *args: subprocess.run(  # noqa: E731 - the console's own call: a list, in the project root
+            [str(cli), "--session", session, *args], cwd=self.root, capture_output=True, text=True, check=False,
+            env={**{k: v for k, v in env.items() if k != "PYTHONPATH"}, "COORDINATION_LOG": "off"})
+        shown = json.loads(console("task", "show", bug).stdout)  # everything but a claim passes straight through
+        self.assertEqual((shown["ok"], shown["data"]["id"]), (True, bug))
+        claim = ("task", "claim", bug, "--agent", "jade", "--if-revision", str(shown["data"]["revision"]))
+        refused = console(*claim)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design")
+        self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "todo")
+        due = json.loads(softory(self.root, "queue", "--agent", "darwin").stdout)["design_targets_due"]
+        self.assertEqual([r["id"] for r in due], [bug])  # still on the designer's list
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
+                env={**os.environ, **start(self.root, "darwin")})
+        taken = console(*claim)
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+        self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "in_progress")
+
+    def test_dropping_a_storys_design_wakes_the_designer_for_its_ui_tasks(self) -> None:
+        due = lambda since: [i for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", "darwin", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+            if "design target" in r["why"] for i in r["ids"]]
+        time.sleep(1.1)  # records are stamped to the second
+        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Darwin ran after the build task was filed
+        time.sleep(1.1)
+        self.assertEqual(due(ran), [])  # the task waits for the story's design, not for a target
+        softory(self.root, "drop", self.design_task, "--reason", "The story reuses the existing screen",
+                "--actor", "quinn", env={**os.environ, **start(self.root, "quinn")})
+        self.assertEqual(due(ran), [self.task])  # the drop stamped the design task only, and he is still woken
 
     def test_a_claim_is_checked_in_the_database_it_names(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

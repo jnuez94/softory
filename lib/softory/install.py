@@ -211,7 +211,8 @@ def _copy_bundle(source: Path, bundle: Path) -> None:
             _copy_tree(origin, bundle / part)
         elif origin.is_file():
             shutil.copy2(origin, bundle / part)
-    (bundle / "bin" / "softory").chmod(0o755)
+    for launcher in ("softory", "softory-coordination"):
+        (bundle / "bin" / launcher).chmod(0o755)
 
 
 def _move_state(bundle: Path, state: Path) -> list[str]:

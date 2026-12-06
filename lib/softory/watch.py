@@ -83,6 +83,8 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
         # unit itself: the dependency's own finish is the news, whichever of the two came last.
         if board.by_id[task_id]["status"] == "blocked":
             touched[task_id] = max([touched.get(task_id, ""), *_dependencies_done(board, task_id)])
+    for task_id, dropped in design.targets_due_since(board, charter).items():  # news for the designer
+        touched[task_id] = max(touched.get(task_id, ""), dropped)
     freed_at = holds.released(project, coord)
     for task_id, freed in freed_at.items():  # and the owner's answer
         if task_id in touched:

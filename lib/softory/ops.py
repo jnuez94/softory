@@ -429,9 +429,33 @@ def _refuse_bare_handoff(project: Project, coord: Coordination, args: list[str])
     ready_for_review(project, shown["data"])
 
 
+def console_claim_check(args: list[str]) -> int:
+    """For ``bin/softory-coordination``: refuse a ``task claim`` that ``softory coord`` would refuse for
+    design, in the CLI's own error shape, and return the exit code (0 lets the claim through)."""
+    from .errors import SoftoryError  # noqa: PLC0415
+
+    try:
+        project = Project.find()
+        chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
+        _refuse_claim_before_design(project, Coordination(str(project.coordination_bin), project.root, db=chosen), args)
+    except SoftoryError as error:
+        if error.code != "waits_for_design":
+            return 0  # not softory's to judge: the CLI answers for anything else
+        print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message, "details": None}}),
+              file=sys.stderr)
+        return 3
+    return 0
+
+
 def tracker(project: Project, args: list[str]) -> int:
-    """Run the tracker console from the bundle, against this project's database."""
+    """Run the tracker console from the bundle, against this project's database. The console runs the
+    coordination CLI itself, so it is given softory's stand-in for it (``bin/softory-coordination``), which
+    applies the design wait to a claim made in the browser. An owner who set ``COORDINATION_BIN`` keeps it."""
     env = dict(os.environ)
+    gate = project.bundle / "bin" / "softory-coordination"
+    if not env.get("COORDINATION_BIN") and gate.is_file():
+        env["COORDINATION_BIN"] = str(gate)
+        env["SOFTORY_COORDINATION_BIN"] = str(project.coordination_bin)
     env["PYTHONPATH"] = str(project.bundle / "tracker") + os.pathsep + env.get("PYTHONPATH", "")
     os.chdir(project.root)
     os.execvpe(sys.executable, [sys.executable, "-m", "coordination_ui", *args], env)

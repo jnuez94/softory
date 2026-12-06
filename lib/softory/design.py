@@ -68,6 +68,19 @@ def targets_due(board: Any, charter: dict[str, Any], agent: str) -> list[str]:
                   if what == TARGET and agent in designers(board.gates, i))
 
 
+def targets_due_since(board: Any, charter: dict[str, Any]) -> dict[str, str]:
+    """For each unit that waits for a target because its story's design was dropped: when that happened.
+    The drop stamps the design task, not the build tasks, and it is what puts them on the designer's list."""
+    found = {}
+    for task_id, what in held(board, charter).items():
+        story = parent_of(board.show(task_id)) if what == TARGET else None
+        dropped = [str(d.get("updated_at") or "") for d in board.children.get(story, [])
+                   if lane_of(d) == "design" and resolution_of(d)] if story else []
+        if dropped:
+            found[task_id] = max(dropped)
+    return found
+
+
 def designers(gates: dict[str, Any], task_id: str | None = None) -> list[str]:
     """Who may say how UI should look: the ``ui`` tag's reviewers, their stand-ins, and whoever reviews
     in their place (the owner)."""
