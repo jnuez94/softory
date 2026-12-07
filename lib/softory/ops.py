@@ -179,10 +179,8 @@ def coord(project: Project, args: list[str]) -> int:
             args = ["--session", found, *args]
     args = _without_refused_actor(binary, args)
     # Checked on the arguments the tracker will get: softory's own --actor is gone by now, so its value can't
-    # be read as the task. The command runs in the database it names (--db, or COORDINATION_DB), so the
-    # check reads that one.
-    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
-    _refuse_claim_before_design(project, Coordination(binary, project.root, db=chosen), args)
+    # be read as the task.
+    _refuse_claim_before_design(project, Coordination(binary, project.root), args)
     also = _stack_siblings(project, Coordination(binary, project.root), args)
     done = _run(binary, args)
     sys.stdout.write(done.stdout)
@@ -305,23 +303,29 @@ def _refuse_wrong_record(project: Project, args: list[str]) -> None:
 
 
 def _refuse_claim_before_design(project: Project, coordination: Coordination, args: list[str]) -> None:
-    """Refuse ``task claim`` on ui work that still waits for design (``design.held``). The queue and the
+    """Refuse ``task claim`` on ui work that still waits for design (``design.readiness``). The queue and the
     scheduler already skip it; a builder that is already running could claim it anyway."""
     i = _command_at(args)
     if args[i:i + 2] != ["task", "claim"]:
         return
-    from . import charter, design  # noqa: PLC0415
     from .errors import SoftoryError  # noqa: PLC0415
     from .units import tags_of, lane_of  # noqa: PLC0415
     from .work import Board  # noqa: PLC0415
 
+    # The check reads this project's database, so the claim has to be for it. A claim that names another
+    # database (--db, or COORDINATION_DB) is for another project's work, with that project's rules.
+    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip()
+    if chosen and Path(chosen).expanduser().resolve() != project.database:
+        raise SoftoryError(f"This claim names the database {chosen}, and softory here checks claims for "
+                           f"{project.root} ({project.database}). Run the claim from the project that database "
+                           "belongs to, or leave --db and COORDINATION_DB out to claim here.", "wrong_database")
     target = _claimed_task(args[i + 2:])
     agent = _option(args, "--agent")
     shown = coordination.call("task", "show", target) if target and agent else {}
     task = shown.get("data") if shown.get("ok") else None
     if not task or not ("ui" in tags_of(task) or lane_of(task) == "frontend"):
         return  # a claim the CLI will refuse (no task, no agent) or one with no design to wait for
-    why = design.claim_refusal(Board(project, coordination, reviews={}), charter.load(project), target, agent)
+    why = Board(project, coordination, reviews={}).design.claim_refusal(target, agent)
     if why:
         raise SoftoryError(why, "waits_for_design")
 
@@ -436,10 +440,9 @@ def console_claim_check(args: list[str]) -> int:
 
     try:
         project = Project.find()
-        chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip() or None
-        _refuse_claim_before_design(project, Coordination(str(project.coordination_bin), project.root, db=chosen), args)
+        _refuse_claim_before_design(project, Coordination(str(project.coordination_bin), project.root), args)
     except SoftoryError as error:
-        if error.code != "waits_for_design":
+        if error.code not in ("waits_for_design", "wrong_database"):
             return 0  # not softory's to judge: the CLI answers for anything else
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message, "details": None}}),
               file=sys.stderr)

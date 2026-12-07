@@ -584,9 +584,9 @@ class WorkflowTest(unittest.TestCase):
         status = lambda asked: coord(self.root, "decision", "show", asked["decision"])["data"]["status"]  # noqa: E731
         ask = lambda who: json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",  # noqa: E731
                                              "--why", "Gold is away", "--actor", who).stdout)
-        first, second = ask("jade"), ask("quinn")
+        first, second, third = ask("jade"), ask("quinn"), ask("greg")
         with mock.patch.object(owner, "_apply_waiver", side_effect=owner.SoftoryError("disk full", "io")):
-            for proposal in ("PROP-1", "PROP-2"):  # the tracker took the yes; the grant was never written
+            for proposal in ("PROP-1", "PROP-2", "PROP-3"):  # the tracker took the yes; the grant was never written
                 with self.assertRaises(owner.SoftoryError):
                     owner.approve(project, board, [proposal], confirm=lambda _text: None)
         self.assertEqual([status(first), status(second)], ["accepted", "accepted"])
@@ -597,9 +597,12 @@ class WorkflowTest(unittest.TestCase):
         retried = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
         self.assertEqual(retried["status"], "lapsed")
         self.assertIn("nothing to grant", retried["note"])
+        # A change of mind gets the same answer: one set of rules, whichever command meets the proposal.
+        late = owner.approve(project, board, ["PROP-3"], reject=True, confirm=lambda _text: None)
+        self.assertEqual((late["status"], "nothing to grant" in late["note"]), ("lapsed", True))
         self.assertEqual(owner.lapse_finished(project, board), ["PROP-2"])  # and the cleanup does the same unasked
-        self.assertEqual([status(first), status(second)], ["superseded", "superseded"])
-        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed", "lapsed"])
+        self.assertEqual([status(first), status(second), status(third)], ["superseded"] * 3)
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed"] * 3)
         self.assertFalse(local().get("waivers"))
 
     def test_cleanup_finishes_a_grant_that_stopped_before_its_hash(self) -> None:

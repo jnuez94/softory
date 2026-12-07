@@ -210,6 +210,23 @@ def _granted(project: Project, proposal: dict[str, Any]) -> bool:
     return any(row.get("decision") == proposal["decision"] for row in project.local().get(key) or [])
 
 
+def _recover(project: Project, coord: Coordination, owner: str, proposal: dict[str, Any]) -> str:
+    """What an earlier approval left behind, for a proposal whose decision stands as accepted. ``softory
+    approve`` and the cleanup both settle such a proposal through here, under the proposals lock, so the two
+    can't treat it differently. Returns how the decision stands afterwards.
+
+    The grant is saved: the hash of local.json that the grant was to record is recorded now, if it wasn't
+    (``finish_local``), so the proposal never leaves the list with settings the next check reads as edited.
+    The grant isn't saved and the work is done: the approval is obsolete and is retired with nothing granted.
+    The grant isn't saved and the work is open: it stays accepted, for the caller to write the grant or refuse.
+    Every step is safe to repeat.
+    """
+    if _granted(project, proposal):
+        project.finish_local()
+        return "accepted"
+    return _retire(coord, owner, proposal) if _finished(coord, proposal) else "accepted"
+
+
 def lapse_finished(project: Project, coord: Coordination) -> list[str]:
     """Close open proposals whose every unit is done. Three waiver requests sat open in Tablet for weeks
     after their tasks closed, and the owner's digest kept listing them. The proposal and its decision stay
@@ -239,10 +256,8 @@ def lapse_finished(project: Project, coord: Coordination) -> list[str]:
                     continue  # settled while this run waited for the lock
                 stands = _settle(coord, project.owner_id, row, "superseded", f"{', '.join(_units(row))} finished "
                                  f"before the owner decided {row['id']}, so softory closed it")
-                if stands == "accepted" and not _granted(project, row):
-                    stands = _retire(coord, project.owner_id, row)  # an approval that stopped, for done work
                 if stands == "accepted":
-                    project.finish_local()  # granted, hash not yet recorded: record it before it leaves the list
+                    stands = _recover(project, coord, project.owner_id, row)  # an approval that stopped
                 row.update(status=_SETTLED.get(stands, "lapsed"), decided_at=_now())
             lapsed += [seen["id"]] if stands == "superseded" else []  # counted once it is saved
         except (SoftoryError, OSError, ValueError):
@@ -329,8 +344,8 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
             wanted = "superseded"
             note = f"{', '.join(_units(proposal))} finished before the owner decided {proposal_id}, so softory closed it"
         stands = _settle(coord, owner, proposal, wanted, note)
-        if stands == "accepted" and wanted == "superseded" and not _granted(project, proposal):
-            stands = _retire(coord, owner, proposal)  # an earlier approval got as far as the decision only
+        if stands == "accepted":
+            stands = _recover(project, coord, owner, proposal)  # an earlier approval may have stopped part way
         if stands == "accepted" and reject and not _granted(project, proposal):
             # An approval recorded its decision and failed before the grant. Marking the proposal now would
             # take it off the open list with nothing granted and no way back.
@@ -343,10 +358,6 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
                 result.update(_apply_grant(project, coord, change, proposal["decision"]))
             else:
                 result.update(_apply_waiver(project, coord, change, proposal["decision"]))
-        if stands == "accepted":
-            # Whichever way the proposal is settled as approved, approve or reject: a grant an earlier run
-            # wrote without recording its hash is recorded first, so the settings from before it stop passing.
-            project.finish_local()
         proposal.update(status=_SETTLED[stands], decided_at=_now())
         result["status"] = proposal["status"]
         if stands != ("rejected" if reject else "accepted"):

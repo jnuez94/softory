@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,49 +35,77 @@ def settings(charter: dict[str, Any]) -> dict[str, Any]:
     return {"wait_for_design": True, "detect": True, **(charter.get("design") or {})}
 
 
-#: What ``held`` maps a unit to when it waits for a target on itself, not for a story's design task.
+#: What ``Readiness.waits`` maps a unit to when it waits for a target on itself, not for a story's design task.
 TARGET = "target"
 
 
-def held(board: Any, charter: dict[str, Any]) -> dict[str, str]:
-    """Todo UI build work that waits for design, mapped to the story's open design task, or to ``TARGET``
-    for a ui task or bug that needs Darwin's target on the unit itself."""
+@dataclass(frozen=True)
+class Readiness:
+    """Where every unstarted UI build unit stands with design, read once from one board. The queue, the
+    claim check, the designer's list and the wakeups all read this, so they can't disagree.
+
+    ``waits``: the unit -> its story's open design task, or ``TARGET`` when it needs Darwin's target on itself.
+    ``released``: the unit -> when design stopped holding it (its story's design finished, it got its
+    target, or a dropped design task left nothing else to wait for). A release is news for its builder.
+    ``target_due_since``: a unit in ``waits`` for a target because its story's design was dropped -> when.
+    The drop stamps the design task, not the build tasks, and it is news for the designer.
+    """
+
+    gates: dict[str, Any] = field(default_factory=dict)
+    waits: dict[str, str] = field(default_factory=dict)
+    released: dict[str, str] = field(default_factory=dict)
+    target_due_since: dict[str, str] = field(default_factory=dict)
+
+    def targets_due(self, agent: str) -> list[str]:
+        """The ui units waiting for a target that ``agent`` may give."""
+        return sorted(i for i, what in self.waits.items() if what == TARGET and agent in designers(self.gates, i))
+
+    def claim_refusal(self, task_id: str, agent: str) -> str | None:
+        """Why ``agent`` may not claim the unit yet, or None. The design is a prerequisite, not a hint for the
+        scheduler: a builder already running could claim a waiting unit, which also took it off the
+        designer's list. A designer may claim a unit that waits for a target, since their build is the design."""
+        what = self.waits.get(task_id)
+        if not what or (what == TARGET and agent in designers(self.gates, task_id)):
+            return None
+        return f"{task_id} waits for {waits_for(what)}. Its builder claims it after that."
+
+
+def readiness(board: Any, charter: dict[str, Any]) -> Readiness:
+    """Read the board once. Dropping a design task has two outcomes and both are kept: a unit left with no
+    design behind it now needs a target, and a unit with nothing else to wait for (the story's other
+    design is done, or it has its target) is released at the time of the drop."""
+    found = Readiness(gates=board.gates)
     if not settings(charter)["wait_for_design"]:
-        return {}
-    waiting = {}
+        return found
     for task in board.tasks:
         if not _builds_ui(task) or not _unstarted(board, task):
             continue
-        designs = _story_designs(board, task)
-        open_design = [d["id"] for d in designs if d["status"] != "done"]
-        if open_design:
-            waiting[task["id"]] = open_design[0]
-        elif not designs and _needs_target(board, task) and not target_of(board, task):
-            waiting[task["id"]] = TARGET
-    return waiting
+        story = parent_of(task)
+        designs = [d for d in board.children.get(story, []) if lane_of(d) == "design"
+                   and unit_of(d, board.gates) == "task"] if story else []
+        # A dropped design task is done in the tracker and designed nothing, so it doesn't stand.
+        dropped = [str(d.get("updated_at") or "") for d in designs if resolution_of(d)]
+        standing = [d for d in designs if not resolution_of(d)]
+        still_open = [d["id"] for d in standing if d["status"] != "done"]
+        if still_open:
+            found.waits[task["id"]] = still_open[0]
+        elif standing:
+            found.released[task["id"]] = max([*(str(d.get("updated_at") or "") for d in standing), *dropped])
+        elif _needs_target(board, task):
+            at = target_of(board, task)
+            if at:
+                found.released[task["id"]] = max([at, *dropped])
+            else:
+                found.waits[task["id"]] = TARGET
+                if dropped:
+                    found.target_due_since[task["id"]] = max(dropped)
+    return found
 
 
 def waits_for(what: str) -> str:
-    """The queue's words for one of ``held``'s values."""
+    """The queue's words for one of ``Readiness.waits``'s values."""
     return ("the designer's target: evidence of type design on the unit, saying how it should look and read"
             if what == TARGET else f"its story's design, {what}")
-
-
-def targets_due(board: Any, charter: dict[str, Any], agent: str) -> list[str]:
-    """The ui units waiting for a target that ``agent`` may give."""
-    return sorted(i for i, what in held(board, charter).items()
-                  if what == TARGET and agent in designers(board.gates, i))
-
-
-def targets_due_since(board: Any, charter: dict[str, Any]) -> dict[str, str]:
-    """For each unit that waits for a target because its story's design was dropped: when that happened.
-    The drop stamps the design task, not the build tasks, and it is what puts them on the designer's list."""
-    found = {}
-    for task_id, what in held(board, charter).items():
-        dropped = _dropped_designs_at(board, board.show(task_id)) if what == TARGET else []
-        if dropped:
-            found[task_id] = max(dropped)
-    return found
 
 
 def designers(gates: dict[str, Any], task_id: str | None = None) -> list[str]:
@@ -111,16 +140,6 @@ def target_types(gates: dict[str, Any]) -> set[str]:
     return set((gates.get("ui_target") or {}).get("evidence_types") or [])
 
 
-def claim_refusal(board: Any, charter: dict[str, Any], task_id: str, agent: str) -> str | None:
-    """Why ``agent`` may not claim the unit yet, or None. The design is a prerequisite, not a hint for the
-    scheduler: a builder already running could claim a waiting unit, which also took it off the
-    designer's list. A designer may claim a unit that waits for a target, since their build is the design."""
-    what = held(board, charter).get(task_id)
-    if not what or (what == TARGET and agent in designers(board.gates, task_id)):
-        return None
-    return f"{task_id} waits for {waits_for(what)}. Its builder claims it after that."
-
-
 def _unstarted(board: Any, task: dict[str, Any]) -> bool:
     """Work nobody has begun: todo, or blocked without ever having been claimed. The tracker takes a
     claim straight from blocked once the dependency finishes, so a unit filed with an open dependency
@@ -130,21 +149,6 @@ def _unstarted(board: Any, task: dict[str, Any]) -> bool:
 
 def _builds_ui(task: dict[str, Any]) -> bool:
     return lane_of(task) != "design" and ("ui" in tags_of(task) or lane_of(task) == "frontend")
-
-
-def _story_designs(board: Any, task: dict[str, Any]) -> list[dict[str, Any]]:
-    """The story's design tasks that stand. A dropped one is done in the tracker and designed nothing, so
-    it doesn't count: the story's ui units then need a target each, as in a story filed without design."""
-    story = parent_of(task)
-    return [d for d in board.children.get(story, []) if lane_of(d) == "design"
-            and unit_of(d, board.gates) == "task" and not resolution_of(d)] if story else []
-
-
-def _dropped_designs_at(board: Any, task: dict[str, Any]) -> list[str]:
-    """When each design task of the unit's story was dropped (its last change, which the drop is)."""
-    story = parent_of(task)
-    return [str(d.get("updated_at") or "") for d in board.children.get(story, [])
-            if lane_of(d) == "design" and unit_of(d, board.gates) == "task" and resolution_of(d)] if story else []
 
 
 def _needs_target(board: Any, task: dict[str, Any]) -> bool:
@@ -228,25 +232,3 @@ def _broken(count: int, why: str) -> dict[str, Any]:
 def unscanned(why: str) -> dict[str, Any]:
     """A failed result for a unit softory couldn't scan at all."""
     return _broken(0, why)
-
-
-def released(board: Any, charter: dict[str, Any]) -> dict[str, str]:
-    """When design stopped holding each todo UI unit (its story's design finished, or it got its target): a
-    release is news, so the builder wakes on it even if it last looked while the hold was on."""
-    if not settings(charter)["wait_for_design"]:
-        return {}
-    found = {}
-    for task in board.tasks:
-        if not _builds_ui(task) or not _unstarted(board, task):
-            continue
-        designs = _story_designs(board, task)
-        # Dropping a design task can be what ends the wait: the story's other design was done long ago, or
-        # the unit already had its target. The drop stamps only the dropped task, so its time counts here.
-        dropped = _dropped_designs_at(board, task)
-        if designs and all(d["status"] == "done" for d in designs):
-            found[task["id"]] = max([*(str(d.get("updated_at") or "") for d in designs), *dropped])
-        elif not designs and _needs_target(board, task):
-            at = target_of(board, task)
-            if at:
-                found[task["id"]] = max([at, *dropped])
-    return found

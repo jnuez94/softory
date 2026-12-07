@@ -59,6 +59,19 @@ class Project:
     def coordination_bin(self) -> Path:
         return self.root / COORDINATION_BIN
 
+    @property
+    def database(self) -> Path:
+        """This project's coordination database, as the coordination CLI finds it from the project root:
+        the ``database`` line of ``.coordination/config.yml``, a path under ``.coordination``."""
+        folder = self.root / ".coordination"
+        try:
+            lines = (folder / "config.yml").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            lines = []
+        named = next((line.split(":", 1)[1].strip().strip("'\"") for line in lines
+                      if line.strip().startswith("database:")), "")
+        return (folder / (named or "coordination.sqlite3")).resolve()
+
     def factory_file(self, relative: str) -> Path:
         return self.bundle / "factory" / relative
 

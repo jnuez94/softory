@@ -427,6 +427,14 @@ class Board:
         self._held: dict[str, str] | None = None
         self._unreferenced: set[str] | None = None
         self._in_session: dict[tuple[str, str], bool] = {}
+        self._design: design_rules.Readiness | None = None
+
+    @property
+    def design(self) -> design_rules.Readiness:
+        """Where UI build work stands with design, read once for this board (``design.readiness``)."""
+        if self._design is None:
+            self._design = design_rules.readiness(self, charter.load(self.project))
+        return self._design
 
     @property
     def held(self) -> dict[str, str]:
@@ -545,7 +553,7 @@ def queue(project: Project, coord: Coordination, agent: str | None, board: Board
         assigned = [a for a in assigned if a["id"] in scope]
     settings = charter.load(project)
     waits = feasibility.held(board, settings)
-    designs = design_rules.held(board, settings)
+    designs = board.design.waits
     for row in assigned:
         if row["id"] in waits:
             row["waits_for"] = "its story's feasibility check"
@@ -572,7 +580,7 @@ def queue(project: Project, coord: Coordination, agent: str | None, board: Board
         result["held"] = [{"id": i, "why": on_hold[i]} for i in mine_held]
     if scope is not None:
         result["scoped_to"] = sorted(scope)
-    targets = [i for i in design_rules.targets_due(board, settings, agent)
+    targets = [i for i in board.design.targets_due(agent)
                if i not in on_hold and (scope is None or i in scope)]
     if targets:  # ui work nobody may start until this role says how it should look
         result["design_targets_due"] = [{"id": i, "title": board.by_id[i]["title"]} for i in targets]

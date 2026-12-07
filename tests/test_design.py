@@ -72,10 +72,10 @@ class DesignUnitTest(unittest.TestCase):
             unit("TASK-3", "todo", "unit:task,parent:STORY-1,lane:backend"),
             unit("TASK-4", "todo", "unit:task,parent:STORY-1,lane:backend,ui"),
         ])
-        self.assertEqual(design.held(board, CHARTER), {"TASK-2": "TASK-1", "TASK-4": "TASK-1"})
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"TASK-2": "TASK-1", "TASK-4": "TASK-1"})
         board.tasks[1]["status"] = "done"
-        self.assertEqual(design.held(Board(board.tasks), CHARTER), {})
-        self.assertEqual(design.held(board, {"design": {"wait_for_design": False}}), {})
+        self.assertEqual(design.readiness(Board(board.tasks), CHARTER).waits, {})
+        self.assertEqual(design.readiness(board, {"design": {"wait_for_design": False}}).waits, {})
 
     def test_a_finished_design_releases_its_build_tasks_as_news(self) -> None:
         tasks = [
@@ -84,9 +84,9 @@ class DesignUnitTest(unittest.TestCase):
             unit("TASK-2", "todo", "unit:task,parent:STORY-1,lane:frontend"),
             unit("TASK-3", "todo", "unit:task,parent:STORY-1,lane:backend"),
         ]
-        self.assertEqual(design.released(Board(tasks), CHARTER), {"TASK-2": "2026-11-06T10:00:00Z"})
+        self.assertEqual(design.readiness(Board(tasks), CHARTER).released, {"TASK-2": "2026-11-06T10:00:00Z"})
         tasks[1]["status"] = "review"
-        self.assertEqual(design.released(Board(tasks), CHARTER), {})
+        self.assertEqual(design.readiness(Board(tasks), CHARTER).released, {})
 
     def test_a_ui_bug_or_task_outside_a_designed_story_waits_for_the_designers_target(self) -> None:
         target = {"evidence_type": "design", "uri": "docs/design/BUG-1.md", "added_by": "darwin",
@@ -103,13 +103,13 @@ class DesignUnitTest(unittest.TestCase):
             {**unit("BUG-9", "todo", "unit:bug,ui"), "evidence": [{**target, "added_by": "owner"}]},
         ]
         board = Board(tasks)
-        self.assertEqual(design.held(board, CHARTER),
+        self.assertEqual(design.readiness(board, CHARTER).waits,
                          {"BUG-1": design.TARGET, "BUG-3": design.TARGET, "TASK-8": design.TARGET})
-        self.assertEqual(design.targets_due(board, CHARTER, "darwin"), ["BUG-1", "BUG-3", "TASK-8"])
-        self.assertEqual(design.targets_due(board, CHARTER, "jade"), [])
-        self.assertEqual(design.released(board, CHARTER), {
+        self.assertEqual(design.readiness(board, CHARTER).targets_due("darwin"), ["BUG-1", "BUG-3", "TASK-8"])
+        self.assertEqual(design.readiness(board, CHARTER).targets_due("jade"), [])
+        self.assertEqual(design.readiness(board, CHARTER).released, {
             "BUG-4": "2026-11-23T20:00:00Z", "BUG-5": "2026-11-23T19:00:00Z", "BUG-9": "2026-11-23T20:00:00Z"})
-        self.assertEqual(design.held(board, {"design": {"wait_for_design": False}}), {})
+        self.assertEqual(design.readiness(board, {"design": {"wait_for_design": False}}).waits, {})
 
     def test_blocked_work_nobody_started_waits_too(self) -> None:
         board = Board([
@@ -120,10 +120,10 @@ class DesignUnitTest(unittest.TestCase):
             unit("BUG-4", "blocked", "unit:bug,ui"),  # claimed once, then blocked: it had its start
         ])
         board.started = {"BUG-4"}
-        self.assertEqual(design.held(board, CHARTER), {"TASK-2": "TASK-1", "BUG-3": design.TARGET})
-        self.assertEqual(design.targets_due(board, CHARTER, "darwin"), ["BUG-3"])
-        self.assertIn("BUG-3 waits", design.claim_refusal(board, CHARTER, "BUG-3", "jade"))
-        self.assertIsNone(design.claim_refusal(board, CHARTER, "BUG-4", "jade"))
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"TASK-2": "TASK-1", "BUG-3": design.TARGET})
+        self.assertEqual(design.readiness(board, CHARTER).targets_due("darwin"), ["BUG-3"])
+        self.assertIn("BUG-3 waits", design.readiness(board, CHARTER).claim_refusal("BUG-3", "jade"))
+        self.assertIsNone(design.readiness(board, CHARTER).claim_refusal("BUG-4", "jade"))
 
     def test_claim_arguments_are_read_as_the_cli_reads_them(self) -> None:
         from softory import ops  # noqa: PLC0415
@@ -142,12 +142,12 @@ class DesignUnitTest(unittest.TestCase):
             {**unit("BUG-1", "todo", "unit:bug,ui"), "evidence": [row]},
             {**unit("BUG-2", "todo", "unit:bug,ui"), "created_by": "darwin", "created_at": "2026-11-23T19:00:00Z"},
         ])
-        self.assertEqual(design.held(board, CHARTER), {})
+        self.assertEqual(design.readiness(board, CHARTER).waits, {})
         board.outside = {("evidence", "7"), ("task", "BUG-2")}  # written under Darwin's name, outside his session
-        self.assertEqual(design.held(board, CHARTER), {"BUG-1": design.TARGET, "BUG-2": design.TARGET})
-        self.assertEqual(design.released(board, CHARTER), {})
-        self.assertIn("waits for the designer's target", design.claim_refusal(board, CHARTER, "BUG-1", "jade"))
-        self.assertIsNone(design.claim_refusal(board, CHARTER, "BUG-1", "darwin"))  # his build is the design
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET, "BUG-2": design.TARGET})
+        self.assertEqual(design.readiness(board, CHARTER).released, {})
+        self.assertIn("waits for the designer's target", design.readiness(board, CHARTER).claim_refusal("BUG-1", "jade"))
+        self.assertIsNone(design.readiness(board, CHARTER).claim_refusal("BUG-1", "darwin"))  # his build is the design
 
     def test_a_drop_that_ends_the_wait_is_the_release(self) -> None:
         target = {"id": 7, "evidence_type": "design", "uri": "x.md", "added_by": "darwin",
@@ -162,12 +162,12 @@ class DesignUnitTest(unittest.TestCase):
             {**unit("TASK-6", "todo", "unit:task,parent:STORY-4,lane:frontend,ui"), "evidence": [target]},
             unit("TASK-7", "todo", "unit:task,parent:STORY-4,lane:frontend,ui"),  # no target: the drop frees nothing
         ]
-        self.assertEqual(design.released(Board(tasks), CHARTER), {})
+        self.assertEqual(design.readiness(Board(tasks), CHARTER).released, {})
         for dropped in (tasks[2], tasks[5]):
             dropped.update(status="done", tags=dropped["tags"] + ",resolution:wont-do", updated_at="2026-11-09T12:00:00Z")
         board = Board(tasks)
-        self.assertEqual(design.held(board, CHARTER), {"TASK-7": design.TARGET})
-        self.assertEqual(design.released(board, CHARTER),
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"TASK-7": design.TARGET})
+        self.assertEqual(design.readiness(board, CHARTER).released,
                          {"TASK-3": "2026-11-09T12:00:00Z", "TASK-6": "2026-11-09T12:00:00Z"})  # the drop, not before
 
     def test_a_dropped_design_task_designed_nothing(self) -> None:
@@ -179,18 +179,18 @@ class DesignUnitTest(unittest.TestCase):
             unit("TASK-3", "todo", "unit:task,parent:STORY-1,lane:backend"),
         ]
         board = Board(tasks)
-        self.assertEqual(design.held(board, CHARTER), {"TASK-2": design.TARGET})
-        self.assertEqual(design.targets_due(board, CHARTER, "darwin"), ["TASK-2"])
-        self.assertEqual(design.released(board, CHARTER), {})  # the drop is not a finished design
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"TASK-2": design.TARGET})
+        self.assertEqual(design.readiness(board, CHARTER).targets_due("darwin"), ["TASK-2"])
+        self.assertEqual(design.readiness(board, CHARTER).released, {})  # the drop is not a finished design
         tasks.append(unit("TASK-4", "done", "unit:task,parent:STORY-1,lane:design"))  # its replacement is
-        self.assertEqual(design.held(Board(tasks), CHARTER), {})
+        self.assertEqual(design.readiness(Board(tasks), CHARTER).waits, {})
 
     def test_a_stand_in_for_the_designer_may_give_the_target(self) -> None:
         row = {"evidence_type": "design", "uri": "x.md", "added_by": "avery", "created_at": "2026-11-23T20:00:00Z"}
         board = Board([{**unit("BUG-1", "todo", "unit:bug,ui"), "evidence": [row]}])
-        self.assertEqual(design.held(board, CHARTER), {"BUG-1": design.TARGET})
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET})
         board.gates = {**GATES, "stand_ins": [{"agent": "avery", "roles": ["darwin"]}]}
-        self.assertEqual(design.held(board, CHARTER), {})
+        self.assertEqual(design.readiness(board, CHARTER).waits, {})
 
     def test_the_detector_fails_on_warnings_and_counts_advisories(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -479,7 +479,7 @@ class DesignWorkflowTest(unittest.TestCase):
                 env={**os.environ, **start(self.root, "quinn")})
         self.assertEqual(woken(ran), [self.task])  # the finished design is older than her run; the drop is not
 
-    def test_a_claim_is_checked_in_the_database_it_names(self) -> None:
+    def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
                                  "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
         database = str(self.root / ".coordination/coordination.sqlite3")
@@ -490,16 +490,22 @@ class DesignWorkflowTest(unittest.TestCase):
         for args, env in ((("--db", database, *claim), jade), (claim, {**jade, "COORDINATION_DB": database})):
             refused = softory(self.root, "coord", *args, env=env, check=False)
             self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design", args)
-        # Another database with a task of the same ID that waits for nothing: softory doesn't answer for this one.
+        # Another project's database: softory here has no say over that work, so the claim is refused and
+        # the operator is sent to the project it belongs to. Nothing is claimed in either.
         other, _root = git_project()
         self.addCleanup(other.cleanup)
         install(_root)
         softory(_root, "new", "bug", "--title", "Unrelated", "--lane", "backend", "--type", "functional",
                 "--actor", "quinn")
         elsewhere = str(_root / ".coordination/coordination.sqlite3")
-        passed = softory(self.root, "coord", "--db", elsewhere, *claim, env=jade, check=False)
-        self.assertNotIn("waits_for_design", passed.stderr)
+        for args, env in ((("--db", elsewhere, *claim), jade), (claim, {**jade, "COORDINATION_DB": elsewhere})):
+            refused = softory(self.root, "coord", *args, env=env, check=False)
+            error = json.loads(refused.stderr)["error"]
+            self.assertEqual(error["code"], "wrong_database", args)
+            self.assertIn(elsewhere, error["message"])
+            self.assertIn(str(self.root.resolve()), error["message"])
         self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "todo")
+        self.assertEqual(coord(_root, "task", "show", bug)["data"]["status"], "todo")
 
     def test_an_owner_target_that_cannot_be_filed_leaves_no_session_open(self) -> None:
         from unittest import mock  # noqa: PLC0415

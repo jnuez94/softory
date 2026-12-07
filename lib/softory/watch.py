@@ -75,7 +75,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     charter = charters.load(project)
     for task_id, passed in feasibility.released(board, charter).items():  # a pass releases held work: that's news
         touched[task_id] = max(touched.get(task_id, ""), passed)
-    designed = design.released(board, charter)
+    designed = board.design.released
     for task_id, done in designed.items():  # so does a finished design
         touched[task_id] = max(touched.get(task_id, ""), done)
     for task_id in designed:
@@ -83,7 +83,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
         # unit itself: the dependency's own finish is the news, whichever of the two came last.
         if board.by_id[task_id]["status"] == "blocked":
             touched[task_id] = max([touched.get(task_id, ""), *_dependencies_done(board, task_id)])
-    for task_id, dropped in design.targets_due_since(board, charter).items():  # news for the designer
+    for task_id, dropped in board.design.target_due_since.items():  # news for the designer
         touched[task_id] = max(touched.get(task_id, ""), dropped)
     freed_at = holds.released(project, coord)
     for task_id, freed in freed_at.items():  # and the owner's answer
@@ -100,7 +100,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     rounds = review_rounds(board, int(caps.get("free_evidence_rounds", 1)))
     capped = {i for i, n in rounds.items() if n >= int(caps["review_rounds"])}
     waits = feasibility.held(board, charter)  # todo tasks whose story hasn't passed its feasibility check
-    designs = design.held(board, charter)
+    designs = board.design.waits
     waits |= set(designs)  # and UI build work whose design isn't done
     reasons = []
     hold = is_paused(project, agent)
@@ -147,7 +147,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
         "ui unit in review without its reference check (add one; reviewers wait for it)": no_reference,
         "reviews waiting": [] if batching else reviews,
         "ui work waiting for your design target (softory report <ID> <file> --type design)":
-            [i for i in design.targets_due(board, charter, agent) if i not in on_hold],
+            [i for i in board.design.targets_due(agent) if i not in on_hold],
         "claimed work changed": work["claimed"],
         "assigned work changed": [t["id"] for t in work["assigned"] if t["status"] != "blocked"
                                   and t["id"] not in waits],

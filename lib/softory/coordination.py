@@ -30,10 +30,9 @@ def transient(output: str) -> bool:
 class Coordination:
     """Run coordination CLI commands from a project root and parse their JSON."""
 
-    def __init__(self, binary: Path, root: Path, session: str | None = None, db: str | None = None) -> None:
+    def __init__(self, binary: Path, root: Path, session: str | None = None) -> None:
         self.binary = Path(binary)
         self.root = Path(root)
-        self.db = db  # only for a check of a command that itself names a database (ops.coord)
         self.session = session if session is not None else os.environ.get("COORDINATION_SESSION")
 
     def run(self, *args: str, session: bool = False) -> Any:
@@ -52,7 +51,7 @@ class Coordination:
         """Run one command and return the raw envelope, failed or not."""
         if not self.binary.is_file():
             raise SoftoryError(f"Coordination CLI not found at {self.binary}", "not_installed")
-        command = [str(self.binary), *(["--db", self.db] if self.db else [])]
+        command = [str(self.binary)]
         if session:
             if not self.session:
                 raise SoftoryError(
