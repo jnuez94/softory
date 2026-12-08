@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import stat
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import BUNDLE_DIR, COORDINATION_BIN, STATE_DIR, grants
 from .errors import SoftoryError
@@ -17,6 +20,10 @@ from .gitlocal import main_checkout
 #: records their hashes and makes them read-only; the gate fails closed if
 #: they change. local.json (the owner's stand-ins and waivers) is checked too.
 PROTECTED_DIRS = ("factory/governance", "factory/roles", "lib/softory", "bin")
+
+
+#: (lock file, thread) pairs that hold ``Project.settings_lock`` now, so the holder can take it again.
+_HELD: set[tuple[str, int]] = set()
 
 
 class Project:
@@ -124,41 +131,65 @@ class Project:
         except (OSError, json.JSONDecodeError) as error:
             raise SoftoryError(f"Cannot read {self.local_path}: {error}", "configuration_error") from error
 
-    def save_local(self, settings: dict[str, Any]) -> None:
-        """Write local.json and record its hash. Refuses if it was edited by hand since softory last wrote it."""
-        if "local.json" in (self.integrity_changes() or []):
-            raise SoftoryError(
-                f"{self.local_path} was edited outside softory. Restore it, or reinstall softory to accept it as is.",
-                "configuration_tampered",
-            )
-        text = json.dumps(settings, indent=2, sort_keys=True) + "\n"
-        self.finish_local()
-        manifest = self.manifest()
-        if "integrity" not in manifest:
-            write_protected(self.local_path, text)
+    @contextmanager
+    def settings_lock(self) -> Iterator[None]:
+        """Hold the one lock for local.json and manifest.json. Every read-change-write of either takes it:
+        the owner's stand-in and charter commands, an approval's grant, the cleanup that finishes a grant,
+        and the commands that rewrite the manifest. Each writes a whole document it read earlier, so without
+        the lock one could put back a manifest from before the other's write, and the gate would then read
+        valid settings as edited. A thread that holds it may take it again."""
+        path = self.state / "settings.lock"
+        key = (str(path), threading.get_ident())
+        if key in _HELD:
+            yield
             return
-        # The file and its hash are two writes. The hash to come is recorded first, so a run that stops
-        # between them leaves a local.json the integrity check still knows as softory's own.
-        fresh = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        self.save_manifest({**manifest, "integrity_next": {"local.json": fresh}})
-        write_protected(self.local_path, text)
-        manifest["integrity"]["local.json"] = fresh
-        manifest.pop("integrity_next", None)
-        self.save_manifest(manifest)
+        self.state.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _HELD.add(key)
+            try:
+                yield
+            finally:
+                _HELD.discard(key)
+
+    def save_local(self, settings: dict[str, Any]) -> None:
+        """Write local.json and record its hash. Refuses if it was edited by hand since softory last wrote it.
+        A caller that read the settings it now saves holds ``settings_lock`` from the read to here."""
+        with self.settings_lock():
+            if "local.json" in (self.integrity_changes() or []):
+                raise SoftoryError(
+                    f"{self.local_path} was edited outside softory. Restore it, or reinstall softory to accept it as is.",
+                    "configuration_tampered",
+                )
+            text = json.dumps(settings, indent=2, sort_keys=True) + "\n"
+            self.finish_local()
+            manifest = self.manifest()
+            if "integrity" not in manifest:
+                write_protected(self.local_path, text)
+                return
+            # The file and its hash are two writes. The hash to come is recorded first, so a run that stops
+            # between them leaves a local.json the integrity check still knows as softory's own.
+            fresh = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            self.save_manifest({**manifest, "integrity_next": {"local.json": fresh}})
+            write_protected(self.local_path, text)
+            manifest["integrity"]["local.json"] = fresh
+            manifest.pop("integrity_next", None)
+            self.save_manifest(manifest)
 
     def finish_local(self) -> None:
         """Finish a ``save_local`` that stopped between its writes. If local.json is the file that was
         coming, its hash becomes the recorded one, and the hash before it stops counting: left pending,
         an older copy of local.json put back would still pass and silently take a grant away. If the file
         was never written, the pending hash is dropped."""
-        manifest = self.manifest()
-        coming = (manifest.get("integrity_next") or {}).get("local.json")
-        if "integrity_next" not in manifest:
-            return
-        if coming and self.local_path.is_file() and file_hash(self.local_path) == coming:
-            manifest["integrity"]["local.json"] = coming
-        del manifest["integrity_next"]
-        self.save_manifest(manifest)
+        with self.settings_lock():
+            manifest = self.manifest()
+            coming = (manifest.get("integrity_next") or {}).get("local.json")
+            if "integrity_next" not in manifest:
+                return
+            if coming and self.local_path.is_file() and file_hash(self.local_path) == coming:
+                manifest["integrity"]["local.json"] = coming
+            del manifest["integrity_next"]
+            self.save_manifest(manifest)
 
     def manifest(self) -> dict[str, Any]:
         path = self.bundle / "manifest.json"
@@ -236,11 +267,26 @@ def make_read_only(path: Path) -> None:
 def write_protected(path: Path, text: str) -> None:
     """Rewrite a file softory keeps read-only, and leave it read-only. The file is replaced whole: a
     reader sees the old text or the new, and a write that stops leaves the old. The gate and every retry
-    read manifest.json, so half of one would block both."""
-    fresh = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    read manifest.json, so half of one would block both.
+
+    The replacement is readable by whoever could read the file it replaces, and by nobody else: local.json
+    holds the owner's approvals, and an owner-only file must not come back readable by other users. It is
+    created owner-only, so it is never wider than that while it is written. A new file gets the read
+    permissions the process's umask gives any new file."""
+    fresh = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
     try:
-        fresh.write_text(text, encoding="utf-8")
-        make_read_only(fresh)
+        kept = stat.S_IMODE(path.stat().st_mode) & ~writable
+    except FileNotFoundError:
+        kept = None
+    try:
+        # A file created read-only can still be written through the descriptor that created it, and the
+        # kernel applies the umask to the mode asked for.
+        handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if kept is not None else 0o444)
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+            if kept is not None:
+                os.fchmod(out.fileno(), kept)
         os.replace(fresh, path)
     finally:
         fresh.unlink(missing_ok=True)

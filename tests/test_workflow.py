@@ -639,6 +639,128 @@ class WorkflowTest(unittest.TestCase):
         project.local_path.write_text(before)  # the copy from before the grant no longer passes
         self.assertEqual(project.integrity_changes(), ["local.json"])
 
+    def test_a_saved_grant_is_found_among_stand_ins_kept_the_old_way(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        coord(self.root, "agent", "add", "--id", "avery", "--name", "Avery", "--role", "Reviewer", "--actor", "owner")
+        # softory 0.1 and 0.2 kept stand-ins as {agent: [roles]}, and an upgraded project can still hold that.
+        project.save_local({**project.local(), "stand_ins": {"avery": ["quinn"]}})
+        ask = lambda who: softory(self.root, "propose", "standin", "avery", "--for", "gold", "--task", "TASK-1",  # noqa: E731
+                                  "--why", "Gold is away", "--actor", who)
+        ask("jade"), ask("quinn")
+        done = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)  # the approval reads them
+        self.assertEqual(done["status"], "approved")
+        self.assertEqual([(g["agent"], g["roles"]) for g in project.stand_ins()],
+                         [("avery", ["quinn"]), ("avery", ["gold"])])
+        with mock.patch.object(owner, "_apply_grant", side_effect=owner.SoftoryError("disk full", "io")):
+            with self.assertRaises(owner.SoftoryError):
+                owner.approve(project, board, ["PROP-2"], confirm=lambda _text: None)
+        project.local_path.chmod(0o644)  # the same settings in the old shape, as an upgrade would find them
+        project.local_path.write_text(json.dumps({**project.local(), "stand_ins": {"avery": ["quinn"]}}))
+        manifest = project.manifest()
+        manifest["integrity"]["local.json"] = __import__("hashlib").sha256(project.local_path.read_bytes()).hexdigest()
+        project.save_manifest(manifest)
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        with mock.patch.object(owner, "_finished", side_effect=owner._finished) as looked:
+            self.assertEqual(owner.lapse_finished(project, board), ["PROP-2"])  # and so does the cleanup
+        self.assertTrue(looked.called)
+        self.assertEqual(owner.proposals(project), [])
+
+    def test_finishing_a_grant_and_a_direct_stand_in_change_take_turns(self) -> None:
+        import threading  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        coord(self.root, "agent", "add", "--id", "avery", "--name", "Avery", "--role", "Reviewer", "--actor", "owner")
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        save, saved = Project.save_manifest, []
+
+        def stop_before_the_hash(manifest: dict) -> None:
+            if saved:
+                raise OSError("stopped before the hash was recorded")
+            saved.append(manifest)
+            save(project, manifest)
+
+        with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
+            with self.assertRaises(OSError):
+                owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())  # the waiver is written; its hash is pending
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+
+        # The cleanup has read the manifest and is about to save it. The owner adds a stand-in just then, in
+        # another process as far as the lock can tell (another thread, with its own Project).
+        direct = threading.Thread(target=lambda: owner.add_stand_in(
+            Project(self.root), Coordination(project.coordination_bin, self.root), "avery", ["gold"], [], None,
+            confirm=lambda _text: None))
+        recovering = threading.get_ident()
+
+        def the_owner_adds_a_stand_in_first(self_: Project, manifest: dict) -> None:
+            if threading.get_ident() == recovering and not direct.ident:
+                direct.start()
+                direct.join(timeout=3)  # it waits for the cleanup; unserialized, it would finish here
+            save(self_, manifest)
+
+        with mock.patch.object(Project, "save_manifest", the_owner_adds_a_stand_in_first):
+            owner.lapse_finished(project, board)
+            direct.join(timeout=30)
+        self.assertFalse(direct.is_alive())
+        self.assertEqual([g["agent"] for g in project.stand_ins()], ["avery"])
+        self.assertEqual(len(project.local()["waivers"]), 1)
+        self.assertNotIn("integrity_next", project.manifest())
+        self.assertEqual(project.integrity_changes(), [])  # the manifest knows the settings as they now are
+
+    def test_settings_only_the_owner_can_read_stay_that_way(self) -> None:
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project, write_protected  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        mode = lambda path: stat.S_IMODE(path.stat().st_mode)  # noqa: E731
+        project.save_local(project.local())
+        manifest = project.bundle / "manifest.json"
+        for path in (project.local_path, manifest):
+            path.chmod(0o400)
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertEqual(len(project.local()["waivers"]), 1)  # both were rewritten
+        self.assertEqual((mode(project.local_path), mode(manifest)), (0o400, 0o400))
+        seen = []
+        opened = os.open
+
+        def created(path: str, flags: int, mode: int = 0o777, **more: object) -> int:
+            handle = opened(path, flags, mode, **more)
+            if str(path).endswith(".tmp"):
+                seen.append(stat.S_IMODE(os.fstat(handle).st_mode))
+            return handle
+
+        from unittest import mock  # noqa: PLC0415
+        with mock.patch.object(os, "open", created):
+            write_protected(project.local_path, project.local_path.read_text())
+        self.assertEqual([m & 0o077 for m in seen], [0])  # never wider while it is written
+        fresh = self.root / "fresh.json"
+        before = os.umask(0o027)
+        try:
+            write_protected(fresh, "{}\n")  # a new file: what the umask gives, without the write bits
+        finally:
+            os.umask(before)
+        self.assertEqual(mode(fresh), 0o440)
+
     def test_cleanup_waits_for_an_approval_that_is_between_its_decision_and_its_grant(self) -> None:
         import threading  # noqa: PLC0415
         from unittest import mock  # noqa: PLC0415

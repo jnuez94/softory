@@ -314,11 +314,7 @@ def _refuse_claim_before_design(project: Project, coordination: Coordination, ar
 
     # The check reads this project's database, so the claim has to be for it. A claim that names another
     # database (--db, or COORDINATION_DB) is for another project's work, with that project's rules.
-    chosen = _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip()
-    if chosen and Path(chosen).expanduser().resolve() != project.database:
-        raise SoftoryError(f"This claim names the database {chosen}, and softory here checks claims for "
-                           f"{project.root} ({project.database}). Run the claim from the project that database "
-                           "belongs to, or leave --db and COORDINATION_DB out to claim here.", "wrong_database")
+    _refuse_other_database(project, _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip(), "claim")
     target = _claimed_task(args[i + 2:])
     agent = _option(args, "--agent")
     shown = coordination.call("task", "show", target) if target and agent else {}
@@ -328,6 +324,17 @@ def _refuse_claim_before_design(project: Project, coordination: Coordination, ar
     why = Board(project, coordination, reviews={}).design.claim_refusal(target, agent)
     if why:
         raise SoftoryError(why, "waits_for_design")
+
+
+def _refuse_other_database(project: Project, chosen: str, what: str) -> None:
+    """Refuse a claim, or a console, that names a database other than this project's."""
+    from .errors import SoftoryError  # noqa: PLC0415
+
+    if chosen and Path(chosen).expanduser().resolve() != project.database:
+        raise SoftoryError(f"This {what} names the database {chosen}, and softory here answers for "
+                           f"{project.root} ({project.database}). Run it from the project that database "
+                           "belongs to, or leave --db and COORDINATION_DB out to use this project's.",
+                           "wrong_database")
 
 
 #: The options of ``task claim`` that take a value, with the global ones. ``--no-assign`` takes none.
@@ -439,7 +446,10 @@ def console_claim_check(args: list[str]) -> int:
     from .errors import SoftoryError  # noqa: PLC0415
 
     try:
-        project = Project.find()
+        # softory tracker names the project it was started for. The console runs this from the directory of
+        # the database it serves, which says nothing about whose console it is.
+        launched = os.environ.get("SOFTORY_PROJECT_ROOT")
+        project = Project(Path(launched)) if launched else Project.find()
         _refuse_claim_before_design(project, Coordination(str(project.coordination_bin), project.root), args)
     except SoftoryError as error:
         if error.code not in ("waits_for_design", "wrong_database"):
@@ -455,10 +465,14 @@ def tracker(project: Project, args: list[str]) -> int:
     coordination CLI itself, so it is given softory's stand-in for it (``bin/softory-coordination``), which
     applies the design wait to a claim made in the browser. An owner who set ``COORDINATION_BIN`` keeps it."""
     env = dict(os.environ)
+    # The console serves the database it is given and runs the CLI from that database's project. softory
+    # tracker is this project's console, so another project's database is refused here, before it starts.
+    _refuse_other_database(project, _option(args, "--db") or (env.get("COORDINATION_DB") or "").strip(), "console")
     gate = project.bundle / "bin" / "softory-coordination"
     if not env.get("COORDINATION_BIN") and gate.is_file():
         env["COORDINATION_BIN"] = str(gate)
         env["SOFTORY_COORDINATION_BIN"] = str(project.coordination_bin)
+        env["SOFTORY_PROJECT_ROOT"] = str(project.root)  # the claim check answers for this project, wherever it runs
     env["PYTHONPATH"] = str(project.bundle / "tracker") + os.pathsep + env.get("PYTHONPATH", "")
     os.chdir(project.root)
     os.execvpe(sys.executable, [sys.executable, "-m", "coordination_ui", *args], env)
@@ -470,28 +484,29 @@ def sync(project: Project) -> list[str]:
 
     Which file gets what is decided again each time, from what git tracks now. The install's answer goes
     stale: a file softory created is the project's own once the project commits it."""
-    manifest = project.manifest()
-    before = set(manifest.get("owned_files", []))
-    actions = instructions.plan(project.root, before)
-    was = manifest["instruction_actions"]
-    if "AGENTS.override.md" in was and "AGENTS.override.md" not in actions:
-        # Once softory writes the override it keeps writing it: linked worktrees link to that file, and Codex
-        # reads it before AGENTS.md. It follows the project's AGENTS.md, tracked or not.
-        actions = {"AGENTS.override.md": was["AGENTS.override.md"],
-                   **{name: action for name, action in actions.items() if name != "AGENTS.md"}}
-    generated = project.bundle / "generated"
-    base_file = generated / "base.md" if (generated / "base.md").is_file() else generated / "instructions.md"
-    body = instructions.compose(base_file.read_text(encoding="utf-8"), project.stand_ins())
-    owned = sorted(instructions.write(project.root, actions, body, _installed_scaffold_block(project)))
-    (generated / "instructions.md").write_text(body, encoding="utf-8")
-    if actions != was or owned != manifest.get("owned_files"):
-        # Only the instruction files' own entries change: paths softory worktree --share added stay hidden.
-        patterns = [p for p in manifest["exclude_patterns"] if p.lstrip("/") not in before]
-        patterns += [f"/{name}" for name in owned]
-        gitlocal.write_exclude_block(project.root, patterns)
-        project.save_manifest({**manifest, "instruction_actions": actions, "owned_files": owned,
-                               "exclude_patterns": patterns})
-    return sorted(actions)
+    with project.settings_lock():  # the manifest is read here and written below
+        manifest = project.manifest()
+        before = set(manifest.get("owned_files", []))
+        actions = instructions.plan(project.root, before)
+        was = manifest["instruction_actions"]
+        if "AGENTS.override.md" in was and "AGENTS.override.md" not in actions:
+            # Once softory writes the override it keeps writing it: linked worktrees link to that file, and Codex
+            # reads it before AGENTS.md. It follows the project's AGENTS.md, tracked or not.
+            actions = {"AGENTS.override.md": was["AGENTS.override.md"],
+                       **{name: action for name, action in actions.items() if name != "AGENTS.md"}}
+        generated = project.bundle / "generated"
+        base_file = generated / "base.md" if (generated / "base.md").is_file() else generated / "instructions.md"
+        body = instructions.compose(base_file.read_text(encoding="utf-8"), project.stand_ins())
+        owned = sorted(instructions.write(project.root, actions, body, _installed_scaffold_block(project)))
+        (generated / "instructions.md").write_text(body, encoding="utf-8")
+        if actions != was or owned != manifest.get("owned_files"):
+            # Only the instruction files' own entries change: paths softory worktree --share added stay hidden.
+            patterns = [p for p in manifest["exclude_patterns"] if p.lstrip("/") not in before]
+            patterns += [f"/{name}" for name in owned]
+            gitlocal.write_exclude_block(project.root, patterns)
+            project.save_manifest({**manifest, "instruction_actions": actions, "owned_files": owned,
+                                   "exclude_patterns": patterns})
+        return sorted(actions)
 
 
 def _retire(root: Path, name: str, owned: set[str]) -> bool:

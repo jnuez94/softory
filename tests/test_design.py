@@ -407,6 +407,7 @@ class DesignWorkflowTest(unittest.TestCase):
     def test_a_claim_from_the_tracker_console_gets_the_same_check(self) -> None:
         from unittest import mock  # noqa: PLC0415
         from softory import ops  # noqa: PLC0415
+        from softory.errors import SoftoryError  # noqa: PLC0415
         from softory.project import Project  # noqa: PLC0415
 
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
@@ -425,9 +426,9 @@ class DesignWorkflowTest(unittest.TestCase):
         shown = json.loads(console("task", "show", bug).stdout)  # everything but a claim passes straight through
         self.assertEqual((shown["ok"], shown["data"]["id"]), (True, bug))
         claim = ("task", "claim", bug, "--agent", "jade", "--if-revision", str(shown["data"]["revision"]))
-        refused = console(*claim)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design")
+        for refused in (console(*claim), console("--db", str(project.database), *claim)):
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(json.loads(refused.stderr)["error"]["code"], "waits_for_design")
         self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "todo")
         due = json.loads(softory(self.root, "queue", "--agent", "darwin").stdout)["design_targets_due"]
         self.assertEqual([r["id"] for r in due], [bug])  # still on the designer's list
@@ -435,7 +436,31 @@ class DesignWorkflowTest(unittest.TestCase):
         note.write_text("Keep the full label.\n")
         softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
                 env={**os.environ, **start(self.root, "darwin")})
-        taken = console(*claim)
+        # The console may be started with this project's database named outright, and it passes --db on.
+        database = str(project.database)
+        with mock.patch.object(ops.os, "execvpe") as named, mock.patch.object(ops.os, "chdir"):
+            ops.tracker(project, ["--db", database])
+        self.assertEqual(named.call_args.args[2]["SOFTORY_PROJECT_ROOT"], str(project.root))
+        # Another project's database: softory tracker is this project's console, so it doesn't start.
+        other, elsewhere = git_project()
+        self.addCleanup(other.cleanup)
+        install(elsewhere)
+        softory(elsewhere, "new", "bug", "--title", "Unrelated", "--lane", "backend", "--type", "functional",
+                "--actor", "quinn")
+        foreign = str(elsewhere / ".coordination/coordination.sqlite3")
+        for args, extra in ((["--db", foreign], {}), ([], {"COORDINATION_DB": foreign})):
+            with mock.patch.object(ops.os, "execvpe") as never, mock.patch.object(ops.os, "chdir"), \
+                    mock.patch.dict(os.environ, extra), self.assertRaises(SoftoryError) as refused:
+                ops.tracker(project, args)
+            self.assertEqual((refused.exception.code, never.called), ("wrong_database", False))
+        # And the claim check answers for the project that started the console, not for the directory the
+        # console runs the CLI in: a console serving the other database runs it from that project's root.
+        there = subprocess.run([str(cli), "--db", foreign, "--session", session, *claim], cwd=elsewhere,
+                               capture_output=True, text=True, check=False,
+                               env={**{k: v for k, v in env.items() if k != "PYTHONPATH"}, "COORDINATION_LOG": "off"})
+        self.assertEqual(json.loads(there.stderr)["error"]["code"], "wrong_database")
+        self.assertEqual(coord(elsewhere, "task", "show", bug)["data"]["status"], "todo")
+        taken = console("--db", database, *claim)
         self.assertEqual(taken.returncode, 0, taken.stderr)
         self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "in_progress")
 
@@ -478,6 +503,39 @@ class DesignWorkflowTest(unittest.TestCase):
         softory(self.root, "drop", second, "--reason", "The empty state reuses the list", "--actor", "quinn",
                 env={**os.environ, **start(self.root, "quinn")})
         self.assertEqual(woken(ran), [self.task])  # the finished design is older than her run; the drop is not
+
+    def test_dropping_the_only_design_wakes_the_builder_of_untagged_frontend_work(self) -> None:
+        # Frontend work without the ui tag waits for the story's design and needs no target of its own.
+        plain = json.loads(softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend",
+                                   "--title", "Wire the list", "--actor", "quinn").stdout)["id"]
+        blocked = json.loads(softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend",
+                                     "--title", "Sort the list", "--actor", "quinn").stdout)["id"]
+        first = json.loads(softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "backend",
+                                   "--title", "List endpoint", "--actor", "quinn").stdout)["id"]
+        rev = lambda i: str(coord(self.root, "task", "show", i)["data"]["revision"])  # noqa: E731
+        coord(self.root, "dependency", "add", "--task", blocked, "--depends-on", first, "--actor", "quinn",
+              "--type", "blocks", "--rationale", "needs the endpoint")
+        coord(self.root, "task", "status", blocked, "blocked", "--actor", "quinn", "--if-revision", rev(blocked))
+        softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")  # the plan gained tasks
+        self.assertNotIn("ui", coord(self.root, "task", "show", plain)["data"]["tags"].split(","))
+        pending = lambda since: {r["why"].split(":")[0]: r["ids"] for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", "jade", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+            if "ids" in r}
+        queue = json.loads(softory(self.root, "queue", "--agent", "jade").stdout)
+        self.assertEqual(next(r for r in queue["assigned"] if r["id"] == plain)["waits_for"],
+                         f"its story's design, {self.design_task}")
+        time.sleep(1.1)  # records are stamped to the second
+        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Jade ran while the wait was on
+        time.sleep(1.1)
+        self.assertNotIn(plain, pending(ran).get("assigned work changed", []))
+        softory(self.root, "drop", self.design_task, "--reason", "The story reuses the existing screen",
+                "--actor", "quinn", env={**os.environ, **start(self.root, "quinn")})
+        self.assertIn(plain, pending(ran)["assigned work changed"])  # nothing on the task changed; the drop did
+        # The blocked one becomes claimable when its dependency finishes, and is found by the same scan.
+        self.assertNotIn(blocked, pending(ran).get("blocked ui work you can claim now", []))
+        coord(self.root, "dependency", "resolve", "--task", blocked, "--depends-on", first, "--type", "blocks",
+              "--actor", "quinn")
+        self.assertIn(blocked, pending(ran)["blocked ui work you can claim now"])
 
     def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

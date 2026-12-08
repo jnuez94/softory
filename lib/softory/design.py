@@ -46,7 +46,8 @@ class Readiness:
 
     ``waits``: the unit -> its story's open design task, or ``TARGET`` when it needs Darwin's target on itself.
     ``released``: the unit -> when design stopped holding it (its story's design finished, it got its
-    target, or a dropped design task left nothing else to wait for). A release is news for its builder.
+    target, or a dropped design task left nothing else to wait for, which for frontend work
+    without the ``ui`` tag is the drop of the story's last design). A release is news for its builder.
     ``target_due_since``: a unit in ``waits`` for a target because its story's design was dropped -> when.
     The drop stamps the design task, not the build tasks, and it is news for the designer.
     """
@@ -99,6 +100,10 @@ def readiness(board: Any, charter: dict[str, Any]) -> Readiness:
                 found.waits[task["id"]] = TARGET
                 if dropped:
                     found.target_due_since[task["id"]] = max(dropped)
+        elif dropped:
+            # Frontend work without the ui tag needs no target of its own, so the drop of the story's last
+            # design is all that ended its wait.
+            found.released[task["id"]] = max(dropped)
     return found
 
 

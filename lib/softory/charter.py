@@ -104,15 +104,17 @@ def approve(project: Project, coord: Coordination, path: Path, confirm: Any, lay
     decision = record_decision(coord, owner, "charter", "Charter for unattended runs",
                                "The owner approved the charter softory's runner follows.",
                                json.dumps(overrides, sort_keys=True)[:4000])
-    settings = project.local()
-    before = merge(defaults(project), current)["merge"].get("by")
-    since = settings.get("charter", {}).get("merge_since")
-    if merged["merge"].get("by") != "softory":
-        since = None
-    elif before != "softory" or not since:
-        since = _now()
-    settings["charter"] = {"settings": overrides, "approved": {"at": _now(), "decision": decision}, "merge_since": since}
-    project.save_local(settings)
+    with project.settings_lock():
+        settings = project.local()
+        before = merge(defaults(project), current)["merge"].get("by")
+        since = settings.get("charter", {}).get("merge_since")
+        if merged["merge"].get("by") != "softory":
+            since = None
+        elif before != "softory" or not since:
+            since = _now()
+        settings["charter"] = {"settings": overrides, "approved": {"at": _now(), "decision": decision},
+                               "merge_since": since}
+        project.save_local(settings)
     return {"approved": True, "decision": decision, "changed": changes, "charter": load(project)}
 
 

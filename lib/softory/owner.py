@@ -88,11 +88,12 @@ def _apply_grant(project: Project, coord: Coordination, grant: dict[str, Any], d
                                    grants.describe(grant).replace("`", ""),
                                    "The owner named a stand-in under softory's flex rule (boundaries.md).")
     grant = {**grant, "decision": decision}
-    settings = project.local()
-    held = grants.normalize_stand_ins(settings.get("stand_ins"))
-    if not any(g.get("decision") == decision for g in held):  # an approval run again writes it once
-        settings["stand_ins"] = [*held, grant]
-        project.save_local(settings)
+    with project.settings_lock():  # from the read to the write: the cleanup may be finishing another grant
+        settings = project.local()
+        held = grants.normalize_stand_ins(settings.get("stand_ins"))
+        if not any(g.get("decision") == decision for g in held):  # an approval run again writes it once
+            settings["stand_ins"] = [*held, grant]
+            project.save_local(settings)
     return {"granted": grant, "decision": decision, "regenerated": ops.sync(project)}
 
 
@@ -106,19 +107,21 @@ def remove_stand_in(project: Project, coord: Coordination, agent: str, roles: li
         raise SoftoryError(f"{agent} is not a stand-in", "not_found")
     dropping = set(roles or [r for g in theirs for r in g["roles"]])
     confirm(f"Stop {agent} standing in for {', '.join(sorted(dropping))}")
-    kept = []
-    for grant in current:
-        if grant["agent"] == agent:
-            grant = {**grant, "roles": [r for r in grant["roles"] if r not in dropping]}
-            if not grant["roles"]:
-                continue
-        kept.append(grant)
     owner = project.owner_id
     decision = record_decision(coord, owner, "STANDIN", f"{agent} no longer stands in for {', '.join(sorted(dropping))}",
                                f"{agent} stops acting for {', '.join(sorted(dropping))}.",
                                "The owner removed a stand-in.")
-    settings["stand_ins"] = kept
-    project.save_local(settings)
+    with project.settings_lock():
+        settings = project.local()  # as they are now: the prompt was open, and another command may have written
+        kept = []
+        for grant in grants.normalize_stand_ins(settings.get("stand_ins")):
+            if grant["agent"] == agent:
+                grant = {**grant, "roles": [r for r in grant["roles"] if r not in dropping]}
+                if not grant["roles"]:
+                    continue
+            kept.append(grant)
+        settings["stand_ins"] = kept
+        project.save_local(settings)
     return {"removed": {"agent": agent, "roles": sorted(dropping)}, "decision": decision, "regenerated": ops.sync(project)}
 
 
@@ -206,8 +209,11 @@ def _retire(coord: Coordination, owner: str, proposal: dict[str, Any]) -> str:
 
 def _granted(project: Project, proposal: dict[str, Any]) -> bool:
     """Whether local.json already holds what the proposal asks for, under the proposal's decision."""
-    key = "stand_ins" if proposal["kind"] == "standin" else "waivers"
-    return any(row.get("decision") == proposal["decision"] for row in project.local().get(key) or [])
+    settings = project.local()
+    # Read as the grant writers read them: an install from 0.1 or 0.2 keeps stand_ins as {agent: [roles]}.
+    held = (grants.normalize_stand_ins(settings.get("stand_ins")) if proposal["kind"] == "standin"
+            else grants.normalize_waivers(settings.get("waivers")))
+    return any(row.get("decision") == proposal["decision"] for row in held)
 
 
 def _recover(project: Project, coord: Coordination, owner: str, proposal: dict[str, Any]) -> str:
@@ -221,9 +227,10 @@ def _recover(project: Project, coord: Coordination, owner: str, proposal: dict[s
     The grant isn't saved and the work is open: it stays accepted, for the caller to write the grant or refuse.
     Every step is safe to repeat.
     """
-    if _granted(project, proposal):
-        project.finish_local()
-        return "accepted"
+    with project.settings_lock():  # the look and the finish are one step for any other writer of the settings
+        if _granted(project, proposal):
+            project.finish_local()
+            return "accepted"
     return _retire(coord, owner, proposal) if _finished(coord, proposal) else "accepted"
 
 
@@ -367,13 +374,14 @@ def _decide(project: Project, coord: Coordination, proposal_id: str, reject: boo
 
 
 def _apply_waiver(project: Project, coord: Coordination, change: dict[str, Any], decision: str) -> dict[str, Any]:
-    settings = project.local()
-    held = grants.normalize_waivers(settings.get("waivers"))
-    waiver = next((w for w in held if w.get("decision") == decision), None)
-    if waiver is None:
-        waiver = {**change, "commit": change.get("commit") or "", "decision": decision, "approved_at": _now()}
-        settings["waivers"] = [*held, waiver]
-        project.save_local(settings)
+    with project.settings_lock():
+        settings = project.local()
+        held = grants.normalize_waivers(settings.get("waivers"))
+        waiver = next((w for w in held if w.get("decision") == decision), None)
+        if waiver is None:
+            waiver = {**change, "commit": change.get("commit") or "", "decision": decision, "approved_at": _now()}
+            settings["waivers"] = [*held, waiver]
+            project.save_local(settings)
     result: dict[str, Any] = {"waived": waiver}
     now = verify.commit_of(project.root, coord.task(change["task"])) or ""
     if now != waiver["commit"]:

@@ -75,11 +75,12 @@ def _unslash_exclude_patterns(project: Project, shared: list[str]) -> None:
     Installs from before ``link`` existed wrote ``/.agents/softory/``; rewrite
     those patterns so they also hide the symlinks, and hide shared paths too.
     """
-    manifest = project.manifest()
-    patterns = manifest["exclude_patterns"]
-    fixed = [p.rstrip("/") if not p.endswith("*") else p for p in patterns]
-    fixed += [f"/{relative}" for relative in shared if f"/{relative}" not in fixed]
-    if fixed != patterns:
-        gitlocal.write_exclude_block(project.root, fixed)
-        manifest["exclude_patterns"] = fixed
-        project.save_manifest(manifest)
+    with project.settings_lock():
+        manifest = project.manifest()
+        patterns = manifest["exclude_patterns"]
+        fixed = [p.rstrip("/") if not p.endswith("*") else p for p in patterns]
+        fixed += [f"/{relative}" for relative in shared if f"/{relative}" not in fixed]
+        if fixed != patterns:
+            gitlocal.write_exclude_block(project.root, fixed)
+            manifest["exclude_patterns"] = fixed
+            project.save_manifest(manifest)
