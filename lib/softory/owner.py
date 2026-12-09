@@ -87,7 +87,7 @@ def _apply_grant(project: Project, coord: Coordination, grant: dict[str, Any], d
         decision = record_decision(coord, owner, "STANDIN", f"{grant['agent']} stands in for {', '.join(grant['roles'])}",
                                    grants.describe(grant).replace("`", ""),
                                    "The owner named a stand-in under softory's flex rule (boundaries.md).")
-    grant = {**grant, "decision": decision}
+    grant = {**grant, "decision": decision, "since": grants.today()}
     with project.settings_lock():  # from the read to the write: the cleanup may be finishing another grant
         settings = project.local()
         held = grants.normalize_stand_ins(settings.get("stand_ins"))

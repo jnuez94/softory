@@ -33,18 +33,20 @@ def normalize_stand_ins(raw: Any) -> list[dict[str, Any]]:
     """Grants as a list. Reads softory 0.1/0.2's ``{agent: [roles]}`` too."""
     if isinstance(raw, dict):
         return [_grant(agent, roles) for agent, roles in sorted(raw.items())]
-    return [_grant(g["agent"], g.get("roles") or [], g.get("tasks"), g.get("until"), g.get("decision"))
+    return [_grant(g["agent"], g.get("roles") or [], g.get("tasks"), g.get("until"), g.get("decision"), g.get("since"))
             for g in raw or []]
 
 
 def _grant(agent: str, roles: list[str], tasks: list[str] | None = None, until: str | None = None,
-           decision: str | None = None) -> dict[str, Any]:
-    return {"agent": agent, "roles": sorted(set(roles)), "tasks": sorted(set(tasks or [])),
-            "until": until or None, "decision": decision}
+           decision: str | None = None, since: str | None = None) -> dict[str, Any]:
+    grant = {"agent": agent, "roles": sorted(set(roles)), "tasks": sorted(set(tasks or [])),
+             "until": until or None, "decision": decision}
+    return {**grant, "since": since} if since else grant  # the day it was given; older grants don't say
 
 
 def is_active(grant: dict[str, Any], on: str | None = None) -> bool:
-    return not grant.get("until") or (on or today()) <= grant["until"]
+    day = on or today()
+    return (not grant.get("until") or day <= grant["until"]) and (not grant.get("since") or day >= grant["since"])
 
 
 def stand_ins_for(

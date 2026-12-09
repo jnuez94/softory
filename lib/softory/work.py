@@ -427,7 +427,7 @@ class Board:
         self._held: dict[str, str] | None = None
         self._unreferenced: set[str] | None = None
         self._in_session: dict[tuple[str, str], bool] = {}
-        self._claimers: dict[tuple[str, str], set[str]] = {}
+        self._claimers: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self._design: design_rules.Readiness | None = None
 
     @property
@@ -463,13 +463,14 @@ class Board:
             self._in_session[key] = bool(found and found[0].get("session_id"))
         return self._in_session[key]
 
-    def claimers(self, task_id: str) -> set[str]:
-        """Everyone who ever claimed the unit, from the tracker's audit log."""
+    def claimers(self, task_id: str) -> set[tuple[str, str]]:
+        """Everyone who ever claimed the unit and the day they did, from the tracker's audit log."""
         key = ("claim", task_id)
         if key not in self._claimers:
             rows = self.coord.call("audit", "list", "--object-type", "task", "--object-id", task_id,
                                    "--action", "claim", "--limit", "200")
-            self._claimers[key] = {str(r.get("actor")) for r in (rows.get("data") or [])} if rows.get("ok") else set()
+            self._claimers[key] = {(str(r.get("actor")), str(r.get("created_at") or "")[:10])
+                                   for r in (rows.get("data") or [])} if rows.get("ok") else set()
         return self._claimers[key]
 
     def show(self, task_id: str) -> dict[str, Any]:

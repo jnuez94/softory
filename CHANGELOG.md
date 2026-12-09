@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.14] - 2026-12-09
+
+Four gaps in 0.6.13's design wait, found in review after it merged. Each is a few lines.
+
+- **A stand-in's claim keeps its meaning after the grant ends.** A unit a designer's stand-in claimed and released stays waiting for its target when the grant expires. The claim is judged by the claimant's role on the day of the claim.
+- **A stand-in grant has a first day.** A new grant records the day it was given (`since`), and a target filed before that day doesn't count. Grants from before 0.6.14 record no first day and are read as before.
+- **A builder can't claim a designer's own UI unit without a target.** A `ui` task or bug assigned only to a designer needed no target for anyone, and the tracker lets someone who isn't assigned claim. Now only a designer's claim is let through; the unit stays off the designer's target list, since his build is the design.
+- **Retracting the only target wakes the designer.** `softory supersede` on a target puts the unit back on the designer's list without changing the unit, so `softory pending` now reads the time of the retraction.
+
 ## [0.6.13] - 2026-11-25
 
 What Tablet asked for after 0.6.6. Four feedback notes of 23 November, and two rulings the owner had to give there because softory's instructions didn't.
