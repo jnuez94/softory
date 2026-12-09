@@ -8,12 +8,11 @@ the file and turns the notes into fixes.
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timezone
 from typing import Any
 
-from . import __version__
+from . import __version__, state
 from .errors import SoftoryError
 from .project import Project
 
@@ -41,18 +40,9 @@ def add(project: Project, note: str, kind: str, task: str | None, actor: str | N
         "softory_version": __version__,
     }
     # One write per line in append mode, so notes from parallel agents don't interleave.
-    with path(project).open("a", encoding="utf-8") as log:
-        log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    state.append(project, "feedback.jsonl", entry, ensure_ascii=False)
     return {"recorded": True, "file": str(path(project).relative_to(project.root)), "count": len(entries(project))}
 
 
 def entries(project: Project) -> list[dict[str, Any]]:
-    if not path(project).is_file():
-        return []
-    found = []
-    for line in path(project).read_text(encoding="utf-8").splitlines():
-        try:
-            found.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue  # a torn line never hides the rest
-    return found
+    return state.rows(project, "feedback.jsonl")

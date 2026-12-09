@@ -7,14 +7,12 @@ A unit closed without a commit, or closed any other way, has no entry and doesn'
 
 from __future__ import annotations
 
-import fcntl
-import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 from typing import Any
 
+from . import state
 from .project import Project
 from .units import resolution_of
 
@@ -34,10 +32,7 @@ def path(project: Project) -> Path:
 
 def entries(project: Project) -> dict[str, dict[str, str]]:
     """Unit id to ``{"commit", "by", "at"}``: the commit it closed at, who closed it, and when."""
-    try:
-        return json.loads(path(project).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return state.read(project, "closed.json")
 
 
 def commits(project: Project) -> dict[str, str]:
@@ -51,15 +46,9 @@ def record(project: Project, unit: str, commit: str | None, actor: str) -> None:
     Roles close units in separate processes, so the read, change, and write happen under one lock, and
     the file is replaced whole: a reader sees the old ledger or the new one, never half of either.
     """
-    with (project.state / "closed.lock").open("w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            data = json.loads(path(project).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
+    with state.locked(project, "closed.lock"):
+        data = entries(project)
         data.pop(unit, None)
         if commit:
             data[unit] = {"commit": commit, "by": actor, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        fresh = path(project).with_name(f"closed.json.{os.getpid()}.tmp")
-        fresh.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(fresh, path(project))
+        state.write(project, path(project).name, data)

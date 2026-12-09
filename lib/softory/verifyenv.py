@@ -10,8 +10,6 @@ On macOS the run holds ``caffeinate -i``, so the Mac doesn't sleep under it.
 from __future__ import annotations
 
 import contextlib
-import fcntl
-import json
 import os
 import shlex
 import shutil
@@ -21,46 +19,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import state
 from .project import Project
-
-
-def _queue_file(project: Project) -> Path:
-    return project.state / "verify-queue.json"
 
 
 def waiting(project: Project) -> list[dict[str, Any]]:
     """Verifies running or waiting, oldest first. Entries whose process is gone are left out."""
-    try:
-        rows = json.loads(_queue_file(project).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    rows = state.read(project, "verify-queue.json", [])
     return [row for row in rows if _alive(int(row.get("pid", 0)))]
 
 
 @contextlib.contextmanager
 def turn(project: Project, task_id: str, actor: str) -> Iterator[None]:
     """Wait for this project's verify lock, showing the wait in the queue file, and hold it while running."""
-    run_dir = project.state
-    run_dir.mkdir(parents=True, exist_ok=True)
     me = {"task": task_id, "by": actor, "pid": os.getpid(),
           "since": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     _edit_queue(project, lambda rows: [*rows, me])
     try:
-        with (run_dir / "verify.lock").open("w", encoding="utf-8") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        with state.locked(project, "verify.lock"):
+            yield
     finally:
         _edit_queue(project, lambda rows: [r for r in rows if r.get("pid") != me["pid"] or r.get("task") != task_id])
 
 
 def _edit_queue(project: Project, change: Any) -> None:
-    path = _queue_file(project)
-    with (path.parent / "verify-queue.lock").open("w", encoding="utf-8") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        path.write_text(json.dumps(change(waiting(project)), indent=2) + "\n", encoding="utf-8")
+    with state.locked(project, "verify-queue.lock"):
+        state.write(project, "verify-queue.json", change(waiting(project)))
 
 
 def _alive(pid: int) -> bool:

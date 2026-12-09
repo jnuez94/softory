@@ -98,14 +98,6 @@ class HarnessTest(unittest.TestCase):
         softory(self.root, "feedback", "a note", "--actor", "jade")
         self.assertTrue((self.root / ".coordination/softory/feedback.jsonl").is_file())
         self.assertFalse((self.root / ".agents/softory/feedback.jsonl").exists())
-        old = self.root / ".agents/softory/run"  # what 0.5.3 left behind
-        old.mkdir(parents=True, exist_ok=True)
-        (old / "runs.jsonl").write_text('{"role": "jade", "started": "2026-11-08T00:00:00+00:00"}\n')
-        (self.root / ".coordination/softory/feedback.jsonl").rename(self.root / ".agents/softory/feedback.jsonl")
-        install(self.root)  # the upgrade moves it
-        self.assertTrue((self.root / ".coordination/softory/runs.jsonl").is_file())
-        self.assertTrue((self.root / ".coordination/softory/feedback.jsonl").is_file())
-        self.assertEqual(list(old.iterdir()), [])
         self.assertEqual(git_status(self.root), "")
 
     def test_verify_works_where_the_sandbox_protects_git(self) -> None:

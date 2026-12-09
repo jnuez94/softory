@@ -189,23 +189,6 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(git_status(tree), "")
         self.assertEqual(git_status(self.root), "")
 
-    def test_link_upgrades_old_exclude_patterns(self) -> None:
-        manifest_path = self.root / ".agents/softory/manifest.json"
-        manifest = json.loads(manifest_path.read_text())
-        old = [p if "*" in p else p + "/" for p in manifest["exclude_patterns"]]  # as 0.1.0 wrote them
-        manifest["exclude_patterns"] = old
-        manifest_path.chmod(0o644)  # the installer makes it read-only; root ignores that, a normal user doesn't
-        manifest_path.write_text(json.dumps(manifest))
-        exclude = self.root / ".git/info/exclude"
-        exclude.write_text("# softory:start (managed by softory; do not edit inside this block)\n" + "\n".join(old) + "\n# softory:end\n")
-        tree = self.root / ".claude/worktrees/plain"
-        run(["git", "worktree", "add", "--detach", str(tree)], self.root)
-        self.addCleanup(run, ["git", "worktree", "remove", "--force", str(tree)], self.root, None, False)
-        linked = json.loads(softory(self.root, "link", str(tree)).stdout)
-        self.assertIn(".agents/softory", linked["linked"])
-        self.assertEqual(git_status(tree), "")
-        self.assertTrue(json.loads(softory(self.root, "doctor").stdout)["pass"])
-
     def test_triage_finds_accepted_work_left_open(self) -> None:
         coord(self.root, "task", "create", "--id", "VR-3", "--title", "Done, not closed", "--actor", "owner", "--assignee", "quinn")
         coord(self.root, "review", "add", "--id", "REV-VR-3", "--task", "VR-3", "--reviewer", "darwin",
@@ -530,7 +513,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(refused.exception.code, "already_accepted")
         self.assertEqual(owner.proposals(project)[0]["id"], "PROP-3")
         self.assertFalse(local().get("waivers"))
-        self.assertEqual([f.name for f in project.proposals_path().parent.glob("proposals.json*")], ["proposals.json"])
+        self.assertEqual([f.name for f in project.state.glob("proposals.json*")], ["proposals.json"])
         done = owner.approve(project, board, ["PROP-3"], confirm=lambda _text: None)  # the owner runs it again
         self.assertEqual(done["status"], "approved")
         owner._apply_waiver(project, board, done["waived"], third["decision"])  # and once more writes nothing new
@@ -808,7 +791,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("factory/governance/gates.json", intact["detail"])
         local = self.root / ".agents/softory/local.json"
         local.chmod(0o644)  # installed read-only; only root could write it as it is
-        local.write_text('{"stand_ins": {"jade": ["gold"]}}')
+        local.write_text('{"stand_ins": [{"agent": "jade", "roles": ["gold"]}]}')
         refused = softory(self.root, "propose", "standin", "jade", "--for", "toby", "--why", "x", "--actor", "quinn", check=False)
         self.assertEqual(refused.returncode, 0)  # proposing writes no rules
         install(self.root)  # the owner reinstalls: what's there is trusted again

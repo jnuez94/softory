@@ -17,13 +17,13 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import procs
 from .errors import SoftoryError
 from .project import Project
 from .runstate import state_dir
@@ -180,32 +180,7 @@ def _stop(pid_file: Path) -> bool:
     not the shell. False means something survived even SIGKILL: its claims must stay where they are.
     """
     pid = _pid(pid_file)
-    if pid is None:
-        return True
-    for sig, grace in ((signal.SIGTERM, GRACE), (signal.SIGKILL, GRACE)):
-        if not _group_alive(pid):
-            return True
-        try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        waited = 0.0
-        while waited < grace and _group_alive(pid):
-            time.sleep(0.2)
-            waited += 0.2
-    return not _group_alive(pid)
-
-
-def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return pid is None or procs.stop_group(pid, GRACE)
 
 
 def _alive(pid: int) -> bool:

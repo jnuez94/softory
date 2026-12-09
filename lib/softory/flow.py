@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
-from . import clutter
+from . import clutter, state
 from .coordination import Coordination
 from .project import Project
 from .runstate import all_runs, manual_starts, state_dir
@@ -86,8 +86,7 @@ def report(project: Project, coord: Coordination, days: float = 7, record: bool 
         result["previous"] = {"at": previous["at"], **{k: previous.get(k) for k in COMPARED}}
         result["worse"] = [k for k in COMPARED if _worse(k, numbers.get(k), previous.get(k))]
     if record:
-        with path.open("a", encoding="utf-8") as log:
-            log.write(json.dumps({"at": now.isoformat(timespec="seconds"), "days": days, **numbers}) + "\n")
+        state.append(project, "flow.jsonl", {"at": now.isoformat(timespec="seconds"), "days": days, **numbers})
     return result
 
 
