@@ -61,12 +61,19 @@ class Readiness:
         """The ui units waiting for a target that ``agent`` may give."""
         return sorted(i for i, what in self.waits.items() if what == TARGET and agent in designers(self.gates, i))
 
+    def waits_of(self, agent: str) -> dict[str, str]:
+        """What holds work back for ``agent``: every wait, less the targets ``agent`` may give. A unit
+        assigned to a designer and a builder waits for its target as far as the builder goes, and is the
+        designer's to start, since their build is the design."""
+        return {i: what for i, what in self.waits.items()
+                if not (what == TARGET and agent in designers(self.gates, i))}
+
     def claim_refusal(self, task_id: str, agent: str) -> str | None:
         """Why ``agent`` may not claim the unit yet, or None. The design is a prerequisite, not a hint for the
         scheduler: a builder already running could claim a waiting unit, which also took it off the
         designer's list. A designer may claim a unit that waits for a target, since their build is the design."""
-        what = self.waits.get(task_id)
-        if not what or (what == TARGET and agent in designers(self.gates, task_id)):
+        what = self.waits_of(agent).get(task_id)
+        if not what:
             return None
         return f"{task_id} waits for {waits_for(what)}. Its builder claims it after that."
 
@@ -157,11 +164,14 @@ def _builds_ui(task: dict[str, Any]) -> bool:
 
 
 def _needs_target(board: Any, task: dict[str, Any]) -> bool:
-    """A ui task or bug somebody other than a designer builds. A designer's own ui work is the design."""
+    """A ui task or bug somebody other than a designer may build. Work assigned to designers only is the
+    design. Work a designer shares with a builder still needs its target before the builder starts: the
+    exception is for the designer who is scheduled or claims (``Readiness.waits_of``), not for the unit."""
     tags = set((board.gates.get("ui_target") or {}).get("tags") or [])
     if unit_of(task, board.gates) not in ("task", "bug") or not tags & set(tags_of(task)):
         return False
-    return not set(task.get("assignees") or []) & set(designers(board.gates, task["id"]))
+    assigned = set(task.get("assignees") or [])
+    return not assigned or bool(assigned - set(designers(board.gates, task["id"])))
 
 
 def detector(project: Project) -> Path | None:

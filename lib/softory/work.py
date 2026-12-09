@@ -553,7 +553,7 @@ def queue(project: Project, coord: Coordination, agent: str | None, board: Board
         assigned = [a for a in assigned if a["id"] in scope]
     settings = charter.load(project)
     waits = feasibility.held(board, settings)
-    designs = board.design.waits
+    designs = board.design.waits_of(agent)
     for row in assigned:
         if row["id"] in waits:
             row["waits_for"] = "its story's feasibility check"

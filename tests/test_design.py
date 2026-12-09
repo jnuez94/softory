@@ -103,6 +103,12 @@ class DesignUnitTest(unittest.TestCase):
             {**unit("BUG-9", "todo", "unit:bug,ui"), "evidence": [{**target, "added_by": "owner"}]},
         ]
         board = Board(tasks)
+        shared = Board([{**unit("BUG-1", "todo", "unit:bug,ui"), "assignees": ["darwin", "jade"]}])
+        both = design.readiness(shared, CHARTER)  # the designer and a builder share it: the builder still waits
+        self.assertEqual((both.waits, both.waits_of("jade"), both.waits_of("darwin")),
+                         ({"BUG-1": design.TARGET}, {"BUG-1": design.TARGET}, {}))
+        self.assertIn("BUG-1 waits", both.claim_refusal("BUG-1", "jade"))
+        self.assertIsNone(both.claim_refusal("BUG-1", "darwin"))
         self.assertEqual(design.readiness(board, CHARTER).waits,
                          {"BUG-1": design.TARGET, "BUG-3": design.TARGET, "TASK-8": design.TARGET})
         self.assertEqual(design.readiness(board, CHARTER).targets_due("darwin"), ["BUG-1", "BUG-3", "TASK-8"])
@@ -441,6 +447,19 @@ class DesignWorkflowTest(unittest.TestCase):
         with mock.patch.object(ops.os, "execvpe") as named, mock.patch.object(ops.os, "chdir"):
             ops.tracker(project, ["--db", database])
         self.assertEqual(named.call_args.args[2]["SOFTORY_PROJECT_ROOT"], str(project.root))
+        # A path relative to the project root names the same database from any folder inside the project,
+        # since the console is started from the root.
+        nested = self.root / "web" / "deep"
+        nested.mkdir(parents=True)
+        relative = os.path.relpath(database, self.root)
+        back = Path.cwd()
+        os.chdir(nested)
+        try:
+            with mock.patch.object(ops.os, "execvpe") as from_nested, mock.patch.object(ops.os, "chdir") as moved:
+                ops.tracker(project, ["--db", relative])
+        finally:
+            os.chdir(back)
+        self.assertEqual((from_nested.call_args.args[1][-2:], moved.call_args.args[0]), (["--db", relative], project.root))
         # Another project's database: softory tracker is this project's console, so it doesn't start.
         other, elsewhere = git_project()
         self.addCleanup(other.cleanup)
@@ -536,6 +555,27 @@ class DesignWorkflowTest(unittest.TestCase):
         coord(self.root, "dependency", "resolve", "--task", blocked, "--depends-on", first, "--type", "blocks",
               "--actor", "quinn")
         self.assertIn(blocked, pending(ran)["blocked ui work you can claim now"])
+
+    def test_a_ui_unit_shared_by_the_designer_and_a_builder_waits_for_the_builder_only(self) -> None:
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        coord(self.root, "task", "assign", bug, "--add", "darwin", "--actor", "quinn",
+              "--if-revision", str(coord(self.root, "task", "show", bug)["data"]["revision"]))
+        self.assertEqual(sorted(coord(self.root, "task", "show", bug)["data"]["assignees"]), ["darwin", "jade"])
+        row = lambda who: next(r for r in json.loads(softory(  # noqa: E731
+            self.root, "queue", "--agent", who).stdout)["assigned"] if r["id"] == bug)
+        woken = lambda who: [i for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", who, "--retry-hours", "0", "--since", "2000-01-01T00:00:00+00:00",
+            check=False).stdout)["reasons"] if r["why"] == "assigned work changed" for i in r["ids"]]
+        self.assertIn("designer's target", row("jade")["waits_for"])
+        self.assertNotIn("waits_for", row("darwin"))  # his to start: his build is the design
+        self.assertEqual((bug in woken("jade"), bug in woken("darwin")), (False, True))
+        revision = str(coord(self.root, "task", "show", bug)["data"]["revision"])
+        claim = lambda who: softory(self.root, "coord", "task", "claim", bug, "--agent", who,  # noqa: E731
+                                    "--if-revision", revision, env={**os.environ, **start(self.root, who)}, check=False)
+        self.assertEqual(json.loads(claim("jade").stderr)["error"]["code"], "waits_for_design")
+        self.assertEqual(claim("darwin").returncode, 0)
+        self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "in_progress")
 
     def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

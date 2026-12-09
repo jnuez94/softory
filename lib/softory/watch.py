@@ -100,7 +100,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     rounds = review_rounds(board, int(caps.get("free_evidence_rounds", 1)))
     capped = {i for i, n in rounds.items() if n >= int(caps["review_rounds"])}
     waits = feasibility.held(board, charter)  # todo tasks whose story hasn't passed its feasibility check
-    designs = board.design.waits
+    designs = board.design.waits_of(agent)  # a designer isn't held by a target that is theirs to give
     waits |= set(designs)  # and UI build work whose design isn't done
     reasons = []
     hold = is_paused(project, agent)

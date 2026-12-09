@@ -326,11 +326,12 @@ def _refuse_claim_before_design(project: Project, coordination: Coordination, ar
         raise SoftoryError(why, "waits_for_design")
 
 
-def _refuse_other_database(project: Project, chosen: str, what: str) -> None:
-    """Refuse a claim, or a console, that names a database other than this project's."""
+def _refuse_other_database(project: Project, chosen: str, what: str, base: Path | None = None) -> None:
+    """Refuse a claim, or a console, that names a database other than this project's. A relative path is
+    read from ``base``, the directory the command that gets it will run in (default: this one)."""
     from .errors import SoftoryError  # noqa: PLC0415
 
-    if chosen and Path(chosen).expanduser().resolve() != project.database:
+    if chosen and ((base or Path.cwd()) / Path(chosen).expanduser()).resolve() != project.database:
         raise SoftoryError(f"This {what} names the database {chosen}, and softory here answers for "
                            f"{project.root} ({project.database}). Run it from the project that database "
                            "belongs to, or leave --db and COORDINATION_DB out to use this project's.",
@@ -467,7 +468,8 @@ def tracker(project: Project, args: list[str]) -> int:
     env = dict(os.environ)
     # The console serves the database it is given and runs the CLI from that database's project. softory
     # tracker is this project's console, so another project's database is refused here, before it starts.
-    _refuse_other_database(project, _option(args, "--db") or (env.get("COORDINATION_DB") or "").strip(), "console")
+    _refuse_other_database(project, _option(args, "--db") or (env.get("COORDINATION_DB") or "").strip(), "console",
+                           base=project.root)  # the console is started from the project root, below
     gate = project.bundle / "bin" / "softory-coordination"
     if not env.get("COORDINATION_BIN") and gate.is_file():
         env["COORDINATION_BIN"] = str(gate)
