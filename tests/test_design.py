@@ -52,8 +52,8 @@ class Board:
     def show(self, task_id: str) -> dict:
         return next(t for t in self.tasks if t["id"] == task_id)
 
-    def claimed_before(self, task_id: str) -> bool:
-        return task_id in getattr(self, "started", set())
+    def claimers(self, task_id: str) -> set[str]:
+        return {"jade"} if task_id in getattr(self, "started", set()) else set()
 
     def in_session(self, kind: str, object_id: str) -> bool:  # the tracker's audit: written in its author's session
         return (kind, object_id) not in getattr(self, "outside", set())
@@ -574,8 +574,31 @@ class DesignWorkflowTest(unittest.TestCase):
         claim = lambda who: softory(self.root, "coord", "task", "claim", bug, "--agent", who,  # noqa: E731
                                     "--if-revision", revision, env={**os.environ, **start(self.root, who)}, check=False)
         self.assertEqual(json.loads(claim("jade").stderr)["error"]["code"], "waits_for_design")
-        self.assertEqual(claim("darwin").returncode, 0)
+        darwin = start(self.root, "darwin")
+        taken = softory(self.root, "coord", "task", "claim", bug, "--agent", "darwin", "--if-revision", revision,
+                        env={**os.environ, **darwin})
         self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "in_progress")
+        # The designer holds it and no target is in: the builder still waits, and isn't woken.
+        self.assertIn("designer's target", row("jade")["waits_for"])
+        self.assertNotIn(bug, woken("jade"))
+        # He lets it go as blocked without a target. A claim from blocked is the tracker's to give, and the
+        # builder's is still refused.
+        rev = lambda: str(coord(self.root, "task", "show", bug)["data"]["revision"])  # noqa: E731
+        coord(self.root, "--session", darwin["COORDINATION_SESSION"], "task", "release", bug, "--to", "blocked",
+              "--actor", "darwin", "--if-revision", rev())
+        self.assertEqual(coord(self.root, "task", "show", bug)["data"]["status"], "blocked")
+        again = lambda: softory(self.root, "coord", "task", "claim", bug, "--agent", "jade",  # noqa: E731
+                                "--if-revision", rev(), env={**os.environ, **start(self.root, "jade")}, check=False)
+        self.assertEqual(json.loads(again().stderr)["error"]["code"], "waits_for_design")
+        self.assertIn("designer's target", row("jade")["waits_for"])
+        due = json.loads(softory(self.root, "queue", "--agent", "darwin").stdout)["design_targets_due"]
+        self.assertEqual([r["id"] for r in due], [bug])  # and it is back on the designer's list
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep",
+                env={**os.environ, **darwin})
+        self.assertEqual(again().returncode, 0)  # the target is in: now it is hers
+        del taken
 
     def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

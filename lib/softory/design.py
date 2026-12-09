@@ -153,10 +153,19 @@ def target_types(gates: dict[str, Any]) -> set[str]:
 
 
 def _unstarted(board: Any, task: dict[str, Any]) -> bool:
-    """Work nobody has begun: todo, or blocked without ever having been claimed. The tracker takes a
-    claim straight from blocked once the dependency finishes, so a unit filed with an open dependency
-    would otherwise skip the wait and leave the designer's list."""
-    return task["status"] == "todo" or (task["status"] == "blocked" and not board.claimed_before(task["id"]))
+    """Work no builder has begun: todo, or blocked without a builder ever having claimed it. The tracker
+    takes a claim straight from blocked once the dependency finishes, so a unit filed with an open
+    dependency would otherwise skip the wait and leave the designer's list.
+
+    A designer's claim starts the design, not the build. While a designer holds the unit, and after they
+    release it, a builder who shares it still waits for what the unit waited for, until that is in."""
+    if task["status"] == "todo":
+        return True
+    if task["status"] not in ("blocked", "in_progress"):
+        return False
+    claimed = board.claimers(task["id"])
+    by_builder = claimed - set(designers(board.gates, task["id"]))
+    return not by_builder and (task["status"] == "blocked" or bool(claimed))
 
 
 def _builds_ui(task: dict[str, Any]) -> bool:
