@@ -51,8 +51,10 @@ def add(project: Project, names: list[str], recommended: bool) -> list[str]:
                     f"{source['repository']} @ {source['commit']}\npath: {path}\nlicense: {source['license']}\n",
                     encoding="utf-8",
                 )
-    manifest["external_skills"] = sorted(set(manifest.get("external_skills", [])) | set(wanted))
-    _save(project, manifest)
+    with project.settings_lock():
+        manifest = project.manifest()  # read again: the copy above took a while, and others write the manifest
+        manifest["external_skills"] = sorted(set(manifest.get("external_skills", [])) | set(wanted))
+        _save(project, manifest)
     return wanted
 
 

@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""The coordination CLI as the tracker console runs it under ``softory tracker``.
+
+Every command goes to the project's coordination CLI unchanged, except ``task claim``, which first gets
+the check ``softory coord`` gives it: ui work that still waits for design is refused. The console claims
+through the CLI directly, so without this a claim made in the browser would skip the wait.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+if "claim" in sys.argv[1:]:  # everything else never loads softory: the console reads often
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+    from softory.ops import console_claim_check  # noqa: E402
+
+    refused = console_claim_check(sys.argv[1:])
+    if refused:
+        sys.exit(refused)
+real = os.environ.get("SOFTORY_COORDINATION_BIN")
+if not real:
+    sys.exit("softory-coordination is started by softory tracker, which names the coordination CLI")
+os.execv(real, [real, *sys.argv[1:]])

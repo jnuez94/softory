@@ -178,6 +178,9 @@ def coord(project: Project, args: list[str]) -> int:
         if found:
             args = ["--session", found, *args]
     args = _without_refused_actor(binary, args)
+    # Checked on the arguments the tracker will get: softory's own --actor is gone by now, so its value can't
+    # be read as the task.
+    _refuse_claim_before_design(project, Coordination(binary, project.root), args)
     also = _stack_siblings(project, Coordination(binary, project.root), args)
     done = _run(binary, args)
     sys.stdout.write(done.stdout)
@@ -249,12 +252,13 @@ def _with_option(args: list[str], name: str, value: str) -> list[str]:
 
 
 #: The option that says who a record is from, for the commands a role could file under another name.
-_WRITTEN_BY = {("message", "send"): "--sender", ("review", "add"): "--reviewer"}
+_WRITTEN_BY = {("message", "send"): "--sender", ("review", "add"): "--reviewer", ("evidence", "add"): "--actor"}
 _NAMED_COMMIT = re.compile(r"(?:\bcommit:|\bhead=|\bbase=)([0-9a-f]{7,40})\b")
 
 
 def _refuse_wrong_record(project: Project, args: list[str]) -> None:
-    """Refuse a message or review filed under another role's name, and a review of a commit git doesn't have.
+    """Refuse a message or review filed under another role's name, and a review of a commit git doesn't have
+    or of several commits at once.
     In Tablet Jade sent a message as Avery, and a review named a hash that didn't exist. ``SOFTORY_ROLE`` says
     who is calling; a shell that dropped it can't be checked here, and the session check still applies."""
     from .errors import SoftoryError  # noqa: PLC0415
@@ -282,6 +286,74 @@ def _refuse_wrong_record(project: Project, args: list[str]) -> None:
         if missing:
             raise SoftoryError(f"{', '.join(missing)} is not a commit in this repository. Name the commit you "
                                "reviewed by its full hash (git rev-parse HEAD in your workspace).", "not_found")
+        from . import verify  # noqa: PLC0415
+
+        several = verify.commits_in(project.root, artifact)
+        heads = verify.heads_in(project.root, artifact)
+        if len(heads) > 1:
+            raise SoftoryError(f"--artifact gives {len(heads)} different head= commits, so softory can't tell which "
+                               "one you reviewed. Give one head (the reviewed commit); a base= beside it is fine.",
+                               "invalid_arguments")
+        if len(several) > 1 and verify.named_commit(project.root, artifact) is None:
+            # Tablet's RELEASE-1 sign-off read "<sha>;base=<sha>;evidence=...": accepted here, refused at close.
+            raise SoftoryError(f"--artifact names {len(several)} commits, so softory can't tell which one you reviewed "
+                               "and the gate would not count this review for any of them. Give the reviewed commit "
+                               "alone (--artifact commit:<full hash>) and put its base and evidence in --scope.",
+                               "invalid_arguments")
+
+
+def _refuse_claim_before_design(project: Project, coordination: Coordination, args: list[str]) -> None:
+    """Refuse ``task claim`` on ui work that still waits for design (``design.readiness``). The queue and the
+    scheduler already skip it; a builder that is already running could claim it anyway."""
+    i = _command_at(args)
+    if args[i:i + 2] != ["task", "claim"]:
+        return
+    from .errors import SoftoryError  # noqa: PLC0415
+    from .units import tags_of, lane_of  # noqa: PLC0415
+    from .work import Board  # noqa: PLC0415
+
+    # The check reads this project's database, so the claim has to be for it. A claim that names another
+    # database (--db, or COORDINATION_DB) is for another project's work, with that project's rules.
+    _refuse_other_database(project, _option(args, "--db") or (os.environ.get("COORDINATION_DB") or "").strip(), "claim")
+    target = _claimed_task(args[i + 2:])
+    agent = _option(args, "--agent")
+    shown = coordination.call("task", "show", target) if target and agent else {}
+    task = shown.get("data") if shown.get("ok") else None
+    if not task or not ("ui" in tags_of(task) or lane_of(task) == "frontend"):
+        return  # a claim the CLI will refuse (no task, no agent) or one with no design to wait for
+    why = Board(project, coordination, reviews={}).design.claim_refusal(target, agent)
+    if why:
+        raise SoftoryError(why, "waits_for_design")
+
+
+def _refuse_other_database(project: Project, chosen: str, what: str, base: Path | None = None) -> None:
+    """Refuse a claim, or a console, that names a database other than this project's. A relative path is
+    read from ``base``, the directory the command that gets it will run in (default: this one)."""
+    from .errors import SoftoryError  # noqa: PLC0415
+
+    if chosen and ((base or Path.cwd()) / Path(chosen).expanduser()).resolve() != project.database:
+        raise SoftoryError(f"This {what} names the database {chosen}, and softory here answers for "
+                           f"{project.root} ({project.database}). Run it from the project that database "
+                           "belongs to, or leave --db and COORDINATION_DB out to use this project's.",
+                           "wrong_database")
+
+
+#: The options of ``task claim`` that take a value, with the global ones. ``--no-assign`` takes none.
+_CLAIM_VALUES = {"--agent", "--if-revision", "--session", "--db"}
+
+
+def _claimed_task(rest: list[str]) -> str | None:
+    """The task a ``task claim`` names, read as the coordination CLI reads it: options may come before the
+    ID, and the value of one that takes a value is never the ID."""
+    j = 0
+    while j < len(rest):
+        token = rest[j]
+        if token == "--":
+            return rest[j + 1] if j + 1 < len(rest) else None
+        if not token.startswith("-"):
+            return token
+        j += 2 if token in _CLAIM_VALUES else 1
+    return None
 
 
 def _option(args: list[str], name: str) -> str | None:
@@ -369,9 +441,40 @@ def _refuse_bare_handoff(project: Project, coord: Coordination, args: list[str])
     ready_for_review(project, shown["data"])
 
 
+def console_claim_check(args: list[str]) -> int:
+    """For ``bin/softory-coordination``: refuse a ``task claim`` that ``softory coord`` would refuse for
+    design, in the CLI's own error shape, and return the exit code (0 lets the claim through)."""
+    from .errors import SoftoryError  # noqa: PLC0415
+
+    try:
+        # softory tracker names the project it was started for. The console runs this from the directory of
+        # the database it serves, which says nothing about whose console it is.
+        launched = os.environ.get("SOFTORY_PROJECT_ROOT")
+        project = Project(Path(launched)) if launched else Project.find()
+        _refuse_claim_before_design(project, Coordination(str(project.coordination_bin), project.root), args)
+    except SoftoryError as error:
+        if error.code not in ("waits_for_design", "wrong_database"):
+            return 0  # not softory's to judge: the CLI answers for anything else
+        print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message, "details": None}}),
+              file=sys.stderr)
+        return 3
+    return 0
+
+
 def tracker(project: Project, args: list[str]) -> int:
-    """Run the tracker console from the bundle, against this project's database."""
+    """Run the tracker console from the bundle, against this project's database. The console runs the
+    coordination CLI itself, so it is given softory's stand-in for it (``bin/softory-coordination``), which
+    applies the design wait to a claim made in the browser. An owner who set ``COORDINATION_BIN`` keeps it."""
     env = dict(os.environ)
+    # The console serves the database it is given and runs the CLI from that database's project. softory
+    # tracker is this project's console, so another project's database is refused here, before it starts.
+    _refuse_other_database(project, _option(args, "--db") or (env.get("COORDINATION_DB") or "").strip(), "console",
+                           base=project.root)  # the console is started from the project root, below
+    gate = project.bundle / "bin" / "softory-coordination"
+    if not env.get("COORDINATION_BIN") and gate.is_file():
+        env["COORDINATION_BIN"] = str(gate)
+        env["SOFTORY_COORDINATION_BIN"] = str(project.coordination_bin)
+        env["SOFTORY_PROJECT_ROOT"] = str(project.root)  # the claim check answers for this project, wherever it runs
     env["PYTHONPATH"] = str(project.bundle / "tracker") + os.pathsep + env.get("PYTHONPATH", "")
     os.chdir(project.root)
     os.execvpe(sys.executable, [sys.executable, "-m", "coordination_ui", *args], env)
@@ -383,28 +486,29 @@ def sync(project: Project) -> list[str]:
 
     Which file gets what is decided again each time, from what git tracks now. The install's answer goes
     stale: a file softory created is the project's own once the project commits it."""
-    manifest = project.manifest()
-    before = set(manifest.get("owned_files", []))
-    actions = instructions.plan(project.root, before)
-    was = manifest["instruction_actions"]
-    if "AGENTS.override.md" in was and "AGENTS.override.md" not in actions:
-        # Once softory writes the override it keeps writing it: linked worktrees link to that file, and Codex
-        # reads it before AGENTS.md. It follows the project's AGENTS.md, tracked or not.
-        actions = {"AGENTS.override.md": was["AGENTS.override.md"],
-                   **{name: action for name, action in actions.items() if name != "AGENTS.md"}}
-    generated = project.bundle / "generated"
-    base_file = generated / "base.md" if (generated / "base.md").is_file() else generated / "instructions.md"
-    body = instructions.compose(base_file.read_text(encoding="utf-8"), project.stand_ins())
-    owned = sorted(instructions.write(project.root, actions, body, _installed_scaffold_block(project)))
-    (generated / "instructions.md").write_text(body, encoding="utf-8")
-    if actions != was or owned != manifest.get("owned_files"):
-        # Only the instruction files' own entries change: paths softory worktree --share added stay hidden.
-        patterns = [p for p in manifest["exclude_patterns"] if p.lstrip("/") not in before]
-        patterns += [f"/{name}" for name in owned]
-        gitlocal.write_exclude_block(project.root, patterns)
-        project.save_manifest({**manifest, "instruction_actions": actions, "owned_files": owned,
-                               "exclude_patterns": patterns})
-    return sorted(actions)
+    with project.settings_lock():  # the manifest is read here and written below
+        manifest = project.manifest()
+        before = set(manifest.get("owned_files", []))
+        actions = instructions.plan(project.root, before)
+        was = manifest["instruction_actions"]
+        if "AGENTS.override.md" in was and "AGENTS.override.md" not in actions:
+            # Once softory writes the override it keeps writing it: linked worktrees link to that file, and Codex
+            # reads it before AGENTS.md. It follows the project's AGENTS.md, tracked or not.
+            actions = {"AGENTS.override.md": was["AGENTS.override.md"],
+                       **{name: action for name, action in actions.items() if name != "AGENTS.md"}}
+        generated = project.bundle / "generated"
+        base_file = generated / "base.md" if (generated / "base.md").is_file() else generated / "instructions.md"
+        body = instructions.compose(base_file.read_text(encoding="utf-8"), project.stand_ins())
+        owned = sorted(instructions.write(project.root, actions, body, _installed_scaffold_block(project)))
+        (generated / "instructions.md").write_text(body, encoding="utf-8")
+        if actions != was or owned != manifest.get("owned_files"):
+            # Only the instruction files' own entries change: paths softory worktree --share added stay hidden.
+            patterns = [p for p in manifest["exclude_patterns"] if p.lstrip("/") not in before]
+            patterns += [f"/{name}" for name in owned]
+            gitlocal.write_exclude_block(project.root, patterns)
+            project.save_manifest({**manifest, "instruction_actions": actions, "owned_files": owned,
+                                   "exclude_patterns": patterns})
+        return sorted(actions)
 
 
 def _retire(root: Path, name: str, owned: set[str]) -> bool:

@@ -11,7 +11,11 @@ import time
 import unittest
 from pathlib import Path
 
-from tests.helpers import coord, in_terminal, git_project, git_status, install, needs_sources, revision, run, softory
+import sys
+
+from tests.helpers import REPO, coord, in_terminal, git_project, git_status, install, needs_sources, revision, run, softory
+
+sys.path.insert(0, str(REPO / "lib"))
 
 
 def start(root: Path, role: str) -> dict[str, str]:
@@ -421,6 +425,374 @@ class WorkflowTest(unittest.TestCase):
         waiver = json.loads(softory(self.root, "propose", "waiver", "TASK-2", "--check", "evidence", "--why", "x",
                                     "--actor", "quinn", check=False).stderr)
         self.assertEqual(waiver["error"]["code"], "invalid_arguments")
+
+    def test_a_proposal_about_finished_work_closes_itself(self) -> None:
+        asked = json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",
+                                   "--why", "Gold is away", "--actor", "jade").stdout)
+        self.assertEqual([p["id"] for p in json.loads(softory(self.root, "proposals").stdout)], ["PROP-1"])
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        self.assertEqual(json.loads(softory(self.root, "proposals").stdout), [])  # nothing left for the owner
+        kept = json.loads(softory(self.root, "proposals", "--all").stdout)
+        self.assertEqual([(p["id"], p["status"]) for p in kept], [("PROP-1", "lapsed")])
+        self.assertEqual(coord(self.root, "decision", "show", asked["decision"])["data"]["status"], "superseded")
+        self.assertIn("No open proposal", json.dumps(at_terminal(self.root, "approve", "PROP-1")))
+
+    def test_proposal_cleanup_finishes_what_an_earlier_run_left_half_done(self) -> None:
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        ask = lambda who: json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",  # noqa: E731
+                                             "--why", "Gold is away", "--actor", who).stdout)
+        first, second = ask("jade"), ask("quinn")
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        # A run told the tracker about PROP-1 and died before it marked the proposal.
+        coord(self.root, "decision", "status", first["decision"], "superseded", "--actor", "owner")
+        self.assertEqual(owner.lapse_finished(project, board), ["PROP-1", "PROP-2"])  # finished, not refused
+        self.assertEqual([(p["id"], p["status"]) for p in owner.proposals(project, True)],
+                         [("PROP-1", "lapsed"), ("PROP-2", "lapsed")])
+        self.assertEqual(coord(self.root, "decision", "show", second["decision"])["data"]["status"], "superseded")
+        self.assertEqual(owner.lapse_finished(project, board), [])  # and again changes nothing
+        softory(self.root, "digest")  # the digest, which runs before any role starts, builds
+
+    def test_proposal_cleanup_that_cannot_write_leaves_the_proposal_for_the_next_run(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        owner.lapse_finished(project, board)  # the close above already ran it; make the proposal open again
+        rows = owner.proposals(project, True)
+        rows[0]["status"] = "open"
+        owner._save_proposals(project, rows)
+        for broken in ("_save_proposals", "_load_proposals"):
+            with mock.patch.object(owner, broken, side_effect=OSError(28, "No space left on device")):
+                self.assertEqual(owner.lapse_finished(project, board), [])  # said nothing, raised nothing
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["open"])
+        self.assertEqual(owner.lapse_finished(project, board), ["PROP-1"])  # the next run finishes it
+
+    def test_approval_decides_the_proposal_as_it_stands_after_the_owner_answers(self) -> None:
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        local = lambda: json.loads(project.local_path.read_text()) if project.local_path.is_file() else {}  # noqa: E731
+        asked = json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",
+                                   "--why", "Gold is away", "--actor", "jade").stdout)
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+
+        def the_unit_closes_while_the_prompt_is_open(_text: str) -> None:
+            softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+
+        result = owner.approve(project, board, ["PROP-1"], confirm=the_unit_closes_while_the_prompt_is_open)
+        self.assertEqual(result["status"], "lapsed")
+        self.assertIn("nothing to grant", result["note"])
+        self.assertFalse(local().get("waivers"))  # nothing was written for finished work
+        self.assertEqual(coord(self.root, "decision", "show", asked["decision"])["data"]["status"], "superseded")
+
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "backend", "--title", "Second",
+                "--actor", "quinn")
+        again = json.loads(softory(self.root, "propose", "waiver", "TASK-2", "--check", "review:peer",
+                                   "--why", "Jade is away", "--actor", "gold").stdout)
+
+        def someone_rejects_it_first(_text: str) -> None:
+            coord(self.root, "decision", "status", again["decision"], "rejected", "--actor", "owner")
+
+        result = owner.approve(project, board, ["PROP-2"], confirm=someone_rejects_it_first)
+        self.assertEqual(result["status"], "rejected")
+        self.assertFalse(local().get("waivers"))  # the record was refused, so the settings are untouched
+
+        third = json.loads(softory(self.root, "propose", "waiver", "TASK-2", "--check", "review:peer",
+                                   "--why", "Jade is away", "--actor", "gold").stdout)
+        from unittest import mock  # noqa: PLC0415
+        with mock.patch.object(owner, "_apply_waiver", side_effect=owner.SoftoryError("disk full", "io")):
+            with self.assertRaises(owner.SoftoryError):
+                owner.approve(project, board, ["PROP-3"], confirm=lambda _text: None)
+        self.assertEqual(owner.proposals(project)[0]["id"], "PROP-3")  # still open: the grant wasn't written
+        with self.assertRaises(owner.SoftoryError) as refused:  # a change of mind can't lose it either
+            owner.approve(project, board, ["PROP-3"], reject=True, confirm=lambda _text: None)
+        self.assertEqual(refused.exception.code, "already_accepted")
+        self.assertEqual(owner.proposals(project)[0]["id"], "PROP-3")
+        self.assertFalse(local().get("waivers"))
+        self.assertEqual([f.name for f in project.proposals_path().parent.glob("proposals.json*")], ["proposals.json"])
+        done = owner.approve(project, board, ["PROP-3"], confirm=lambda _text: None)  # the owner runs it again
+        self.assertEqual(done["status"], "approved")
+        owner._apply_waiver(project, board, done["waived"], third["decision"])  # and once more writes nothing new
+        self.assertEqual([w["decision"] for w in local()["waivers"]], [third["decision"]])
+
+        # The grant is two writes, local.json and its hash. A run that stops between them is finished by the
+        # next approve, and the gate doesn't read the half-written state as tampering.
+        fourth = json.loads(softory(self.root, "propose", "waiver", "TASK-2", "--check", "verified",
+                                    "--why", "No test runner here", "--actor", "gold").stdout)
+        saved = []
+
+        def stop_before_the_hash(manifest: dict) -> None:
+            if saved:
+                raise OSError("stopped before the hash was recorded")
+            saved.append(manifest)
+            Project.save_manifest(project, manifest)
+
+        before = project.local_path.read_text()
+        with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
+            with self.assertRaises(OSError):
+                owner.approve(project, board, ["PROP-4"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())
+        self.assertEqual(len(local()["waivers"]), 2)  # written
+        self.assertEqual(owner.proposals(project)[0]["id"], "PROP-4")  # and not yet settled
+        self.assertEqual(project.integrity_changes(), [])
+        # Rejecting it now settles it as approved too, since the grant is written. It records the hash first.
+        late = owner.approve(project, board, ["PROP-4"], reject=True, confirm=lambda _text: None)
+        self.assertEqual((late["status"], "already stood as accepted" in late["note"]), ("approved", True))
+        self.assertEqual([w["decision"] for w in local()["waivers"]], [third["decision"], fourth["decision"]])
+        self.assertNotIn("integrity_next", project.manifest())  # the retry recorded the hash
+        self.assertEqual(json.loads((project.bundle / "manifest.json").read_text()), project.manifest())  # whole, never half
+        self.assertEqual([f.name for f in project.bundle.glob(".*.tmp")], [])
+        after = project.local_path.read_text()
+        project.local_path.chmod(0o644)
+        project.local_path.write_text(before)  # the copy from before the grant no longer passes
+        self.assertEqual(project.integrity_changes(), ["local.json"])
+        project.local_path.write_text(after)
+        self.assertEqual(project.integrity_changes(), [])
+        project.local_path.write_text(project.local_path.read_text().replace("No test runner", "Any"))
+        self.assertEqual(project.integrity_changes(), ["local.json"])  # a hand edit is still caught
+
+    def test_a_half_finished_approval_is_retired_when_its_work_finishes(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        local = lambda: json.loads(project.local_path.read_text()) if project.local_path.is_file() else {}  # noqa: E731
+        status = lambda asked: coord(self.root, "decision", "show", asked["decision"])["data"]["status"]  # noqa: E731
+        ask = lambda who: json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",  # noqa: E731
+                                             "--why", "Gold is away", "--actor", who).stdout)
+        first, second, third = ask("jade"), ask("quinn"), ask("greg")
+        with mock.patch.object(owner, "_apply_waiver", side_effect=owner.SoftoryError("disk full", "io")):
+            for proposal in ("PROP-1", "PROP-2", "PROP-3"):  # the tracker took the yes; the grant was never written
+                with self.assertRaises(owner.SoftoryError):
+                    owner.approve(project, board, [proposal], confirm=lambda _text: None)
+        self.assertEqual([status(first), status(second)], ["accepted", "accepted"])
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        # The owner runs approve again, as the first failure told them to: the work is done, so nothing is granted.
+        retried = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertEqual(retried["status"], "lapsed")
+        self.assertIn("nothing to grant", retried["note"])
+        # A change of mind gets the same answer: one set of rules, whichever command meets the proposal.
+        late = owner.approve(project, board, ["PROP-3"], reject=True, confirm=lambda _text: None)
+        self.assertEqual((late["status"], "nothing to grant" in late["note"]), ("lapsed", True))
+        self.assertEqual(owner.lapse_finished(project, board), ["PROP-2"])  # and the cleanup does the same unasked
+        self.assertEqual([status(first), status(second), status(third)], ["superseded"] * 3)
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["lapsed"] * 3)
+        self.assertFalse(local().get("waivers"))
+
+    def test_cleanup_finishes_a_grant_that_stopped_before_its_hash(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        saved = []
+
+        def stop_before_the_hash(manifest: dict) -> None:
+            if saved:
+                raise OSError("stopped before the hash was recorded")
+            saved.append(manifest)
+            Project.save_manifest(project, manifest)
+
+        before = project.local_path.read_text() if project.local_path.is_file() else "{}"
+        with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
+            with self.assertRaises(OSError):
+                owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())  # local.json holds the waiver; its hash isn't recorded
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        owner.lapse_finished(project, board)  # the work is done, so the cleanup settles the proposal
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["approved"])
+        self.assertNotIn("integrity_next", project.manifest())  # and it recorded the hash first
+        self.assertEqual(project.integrity_changes(), [])
+        project.local_path.chmod(0o644)
+        project.local_path.write_text(before)  # the copy from before the grant no longer passes
+        self.assertEqual(project.integrity_changes(), ["local.json"])
+
+    def test_a_saved_grant_is_found_among_stand_ins_kept_the_old_way(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        coord(self.root, "agent", "add", "--id", "avery", "--name", "Avery", "--role", "Reviewer", "--actor", "owner")
+        # softory 0.1 and 0.2 kept stand-ins as {agent: [roles]}, and an upgraded project can still hold that.
+        project.save_local({**project.local(), "stand_ins": {"avery": ["quinn"]}})
+        ask = lambda who: softory(self.root, "propose", "standin", "avery", "--for", "gold", "--task", "TASK-1",  # noqa: E731
+                                  "--why", "Gold is away", "--actor", who)
+        ask("jade"), ask("quinn")
+        done = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)  # the approval reads them
+        self.assertEqual(done["status"], "approved")
+        self.assertEqual([(g["agent"], g["roles"]) for g in project.stand_ins()],
+                         [("avery", ["quinn"]), ("avery", ["gold"])])
+        with mock.patch.object(owner, "_apply_grant", side_effect=owner.SoftoryError("disk full", "io")):
+            with self.assertRaises(owner.SoftoryError):
+                owner.approve(project, board, ["PROP-2"], confirm=lambda _text: None)
+        project.local_path.chmod(0o644)  # the same settings in the old shape, as an upgrade would find them
+        project.local_path.write_text(json.dumps({**project.local(), "stand_ins": {"avery": ["quinn"]}}))
+        manifest = project.manifest()
+        manifest["integrity"]["local.json"] = __import__("hashlib").sha256(project.local_path.read_bytes()).hexdigest()
+        project.save_manifest(manifest)
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+        with mock.patch.object(owner, "_finished", side_effect=owner._finished) as looked:
+            self.assertEqual(owner.lapse_finished(project, board), ["PROP-2"])  # and so does the cleanup
+        self.assertTrue(looked.called)
+        self.assertEqual(owner.proposals(project), [])
+
+    def test_finishing_a_grant_and_a_direct_stand_in_change_take_turns(self) -> None:
+        import threading  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        coord(self.root, "agent", "add", "--id", "avery", "--name", "Avery", "--role", "Reviewer", "--actor", "owner")
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        save, saved = Project.save_manifest, []
+
+        def stop_before_the_hash(manifest: dict) -> None:
+            if saved:
+                raise OSError("stopped before the hash was recorded")
+            saved.append(manifest)
+            save(project, manifest)
+
+        with mock.patch.object(project, "save_manifest", side_effect=stop_before_the_hash):
+            with self.assertRaises(OSError):
+                owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertIn("integrity_next", project.manifest())  # the waiver is written; its hash is pending
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+
+        # The cleanup has read the manifest and is about to save it. The owner adds a stand-in just then, in
+        # another process as far as the lock can tell (another thread, with its own Project).
+        direct = threading.Thread(target=lambda: owner.add_stand_in(
+            Project(self.root), Coordination(project.coordination_bin, self.root), "avery", ["gold"], [], None,
+            confirm=lambda _text: None))
+        recovering = threading.get_ident()
+
+        def the_owner_adds_a_stand_in_first(self_: Project, manifest: dict) -> None:
+            if threading.get_ident() == recovering and not direct.ident:
+                direct.start()
+                direct.join(timeout=3)  # it waits for the cleanup; unserialized, it would finish here
+            save(self_, manifest)
+
+        with mock.patch.object(Project, "save_manifest", the_owner_adds_a_stand_in_first):
+            owner.lapse_finished(project, board)
+            direct.join(timeout=30)
+        self.assertFalse(direct.is_alive())
+        self.assertEqual([g["agent"] for g in project.stand_ins()], ["avery"])
+        self.assertEqual(len(project.local()["waivers"]), 1)
+        self.assertNotIn("integrity_next", project.manifest())
+        self.assertEqual(project.integrity_changes(), [])  # the manifest knows the settings as they now are
+
+    def test_settings_only_the_owner_can_read_stay_that_way(self) -> None:
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project, write_protected  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        mode = lambda path: stat.S_IMODE(path.stat().st_mode)  # noqa: E731
+        project.save_local(project.local())
+        manifest = project.bundle / "manifest.json"
+        for path in (project.local_path, manifest):
+            path.chmod(0o400)
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        self.assertEqual(len(project.local()["waivers"]), 1)  # both were rewritten
+        self.assertEqual((mode(project.local_path), mode(manifest)), (0o400, 0o400))
+        seen = []
+        opened = os.open
+
+        def created(path: str, flags: int, mode: int = 0o777, **more: object) -> int:
+            handle = opened(path, flags, mode, **more)
+            if str(path).endswith(".tmp"):
+                seen.append(stat.S_IMODE(os.fstat(handle).st_mode))
+            return handle
+
+        from unittest import mock  # noqa: PLC0415
+        with mock.patch.object(os, "open", created):
+            write_protected(project.local_path, project.local_path.read_text())
+        self.assertEqual([m & 0o077 for m in seen], [0])  # never wider while it is written
+        fresh = self.root / "fresh.json"
+        before = os.umask(0o027)
+        try:
+            write_protected(fresh, "{}\n")  # a new file: what the umask gives, without the write bits
+        finally:
+            os.umask(before)
+        self.assertEqual(mode(fresh), 0o440)
+
+    def test_cleanup_waits_for_an_approval_that_is_between_its_decision_and_its_grant(self) -> None:
+        import threading  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+        from softory import owner  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        board = Coordination(project.coordination_bin, self.root)
+        asked = json.loads(softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer",
+                                   "--why", "Gold is away", "--actor", "jade").stdout)
+        session = self.build("TASK-1", "jade")["session"]
+        self.review("TASK-1", "gold", "accepted", 1)
+        write_the_grant, cleaned = owner._apply_waiver, []
+        cleanup = threading.Thread(target=lambda: cleaned.append(owner.lapse_finished(project, board)))
+
+        def paused(*args: object) -> dict:
+            # The tracker holds accepted and the grant isn't written. The work finishes and the digest runs.
+            softory(self.root, "close", "TASK-1", "--actor", "jade", env={"COORDINATION_SESSION": session})
+            cleanup.start()
+            cleanup.join(timeout=3)
+            self.assertTrue(cleanup.is_alive())  # it waits for the approval instead of calling it abandoned
+            return write_the_grant(*args)
+
+        with mock.patch.object(owner, "_apply_waiver", side_effect=paused):
+            done = owner.approve(project, board, ["PROP-1"], confirm=lambda _text: None)
+        cleanup.join(timeout=30)
+        self.assertEqual((done["status"], cleaned), ("approved", [[]]))
+        self.assertEqual(coord(self.root, "decision", "show", asked["decision"])["data"]["status"], "accepted")
+        self.assertEqual([p["status"] for p in owner.proposals(project, True)], ["approved"])
+        self.assertEqual([w["decision"] for w in json.loads(project.local_path.read_text())["waivers"]],
+                         [asked["decision"]])
 
     def test_rules_are_read_only_and_checked(self) -> None:
         gate_file = self.root / ".agents/softory/factory/governance/gates.json"

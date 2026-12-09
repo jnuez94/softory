@@ -20,6 +20,31 @@ from .gate import spec_for as gate_spec
 from .work import Board, actor_of, queue
 
 
+def _claimable(board: Board, task_id: str) -> bool:
+    """Whether the tracker would take a claim: no active ``blocks`` dependency is unfinished."""
+    return not any(dep.get("dependency_type") == "blocks" and dep.get("status", "active") == "active"
+                   and board.by_id.get(dep["depends_on_task_id"], {}).get("status") != "done"
+                   for dep in board.show(task_id).get("dependencies") or [])
+
+
+def _dependencies_done(board: Board, task_id: str) -> list[str]:
+    """When each ``blocks`` dependency of the unit stopped blocking it: when a finished one last changed
+    (its finish, or later), and when a link was resolved by hand. Resolving a link stamps neither task, so
+    that time is read from the tracker's audit log."""
+    found = []
+    for dep in board.show(task_id).get("dependencies") or []:
+        if dep.get("dependency_type") != "blocks":
+            continue
+        other = dep["depends_on_task_id"]
+        if dep.get("status", "active") != "active":
+            rows = board.coord.call("audit", "list", "--object-type", "dependency", "--action", "resolve",
+                                    "--object-id", f"{task_id}:{other}:blocks")
+            found += [str(r.get("created_at") or "") for r in (rows.get("data") or []) if rows.get("ok")]
+        elif board.by_id.get(other, {}).get("status") == "done":
+            found.append(str(board.by_id[other].get("updated_at") or ""))
+    return found
+
+
 def pending(project: Project, coord: Coordination, agent: str | None, since: str | None = None,
             retry_hours: float = 4.0, from_own_run: bool = False) -> dict[str, Any]:
     """Whether a role has anything to do.
@@ -50,8 +75,16 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     charter = charters.load(project)
     for task_id, passed in feasibility.released(board, charter).items():  # a pass releases held work: that's news
         touched[task_id] = max(touched.get(task_id, ""), passed)
-    for task_id, done in design.released(board, charter).items():  # so does a finished design
+    designed = board.design.released
+    for task_id, done in designed.items():  # so does a finished design
         touched[task_id] = max(touched.get(task_id, ""), done)
+    for task_id in designed:
+        # A blocked unit becomes claimable when its last dependency finishes, which changes nothing on the
+        # unit itself: the dependency's own finish is the news, whichever of the two came last.
+        if board.by_id[task_id]["status"] == "blocked":
+            touched[task_id] = max([touched.get(task_id, ""), *_dependencies_done(board, task_id)])
+    for task_id, dropped in board.design.target_due_since.items():  # news for the designer
+        touched[task_id] = max(touched.get(task_id, ""), dropped)
     freed_at = holds.released(project, coord)
     for task_id, freed in freed_at.items():  # and the owner's answer
         if task_id in touched:
@@ -67,7 +100,8 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     rounds = review_rounds(board, int(caps.get("free_evidence_rounds", 1)))
     capped = {i for i, n in rounds.items() if n >= int(caps["review_rounds"])}
     waits = feasibility.held(board, charter)  # todo tasks whose story hasn't passed its feasibility check
-    waits |= set(design.held(board, charter))  # and UI build tasks whose story's design isn't done
+    designs = board.design.waits_of(agent)  # a designer isn't held by a target that is theirs to give
+    waits |= set(designs)  # and UI build work whose design isn't done
     reasons = []
     hold = is_paused(project, agent)
     # The owner let this role work on a few tasks while the pause holds. Scope every list before anything
@@ -75,7 +109,7 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
     scope = allowed_tasks(project, agent) if hold else set()
     in_scope = (lambda ids: [i for i in ids if i in scope]) if scope else (lambda ids: ids)
     if not scope:
-        wanted, rest = unread_messages(coord, agent, board, work)
+        wanted, rest = unread_messages(coord, agent, board, work, design_waits=set(designs))
         direct = [m for m in rest if m.get("recipient") == agent] if own else []  # only for a session that is open
         if wanted:
             reasons.append({"why": "messages that need you", "count": len(wanted)})
@@ -112,9 +146,16 @@ def pending(project: Project, coord: Coordination, agent: str | None, since: str
         "tests not passed at the commit (run softory verify, fix if it fails)": untested,
         "ui unit in review without its reference check (add one; reviewers wait for it)": no_reference,
         "reviews waiting": [] if batching else reviews,
+        "ui work waiting for your design target (softory report <ID> <file> --type design)":
+            [i for i in board.design.targets_due(agent) if i not in on_hold],
         "claimed work changed": work["claimed"],
         "assigned work changed": [t["id"] for t in work["assigned"] if t["status"] != "blocked"
                                   and t["id"] not in waits],
+        # The tracker leaves a unit blocked after its dependencies finish, and takes a claim from there. Once
+        # the design it waited for is in, nothing else would tell its builder.
+        "blocked ui work you can claim now: its design is in and its dependencies are done":
+            [i for i in sorted(designed) if board.by_id[i]["status"] == "blocked" and i not in waits
+             and i not in on_hold and agent in (board.by_id[i].get("assignees") or []) and _claimable(board, i)],
     }.items()}
     for why, ids in waiting.items():
         if changed(ids):
@@ -199,8 +240,8 @@ def _sweep_due(project: Project, simplify: dict[str, Any], now: datetime,
 ACTION_TAGS = {"request", "question", "ruling", "answer", "blocker", "urgent"}
 
 
-def unread_messages(coord: Any, agent: str, board: Any, work: dict[str, Any],
-                    page: int = 100) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def unread_messages(coord: Any, agent: str, board: Any, work: dict[str, Any], page: int = 100,
+                    design_waits: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The role's unread messages, split as ``split_messages`` does. Pages run oldest first, so a page of
     FYIs can't hide a later owner message: read on until one needs the role or the inbox runs out."""
     wanted: list[dict[str, Any]] = []
@@ -209,7 +250,7 @@ def unread_messages(coord: Any, agent: str, board: Any, work: dict[str, Any],
     while not wanted:
         inbox = coord.run("inbox", "list", "--agent", agent, "--limit", str(page), "--offset", str(offset))
         messages = inbox.get("messages", []) if isinstance(inbox, dict) else inbox
-        need, other = split_messages(messages, agent, board, work)
+        need, other = split_messages(messages, agent, board, work, design_waits)
         wanted += need
         rest += other
         if len(messages) < page:
@@ -222,8 +263,8 @@ def unread_messages(coord: Any, agent: str, board: Any, work: dict[str, Any],
 REVIEW_REQUEST = "SOFTORY-REVIEW-"
 
 
-def split_messages(unread: list[dict[str, Any]], agent: str, board: Board,
-                   work: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def split_messages(unread: list[dict[str, Any]], agent: str, board: Board, work: dict[str, Any],
+                   design_waits: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(messages that need the role, the rest). A message needs the role when the owner sent it, it carries an
     action tag, or it names a unit the role builds, holds, reviewed, or owes a review or a close on.
     Acknowledgements and news wake nobody: each woke a paid run in Tablet, and replies woke the sender back.
@@ -233,6 +274,9 @@ def split_messages(unread: list[dict[str, Any]], agent: str, board: Board,
     A handoff's own review request counts for neither list either: reviews wake a reviewer through the review
     queue, which waits for the tests and the charter's batch. A task the queue doesn't list (one from before
     softory's units) has only the request, so there it counts like any tagged message.
+    ``design_waits`` are the ui units still waiting for design: a plain note on one counts for neither list, as
+    for a held unit, so it can't start its builder. A message from the owner, one with an action tag, and any
+    message to the designer whose target the unit waits for count as usual.
     """
     on_hold = getattr(board, "held", {})
     mine = {t["id"] for t in board.tasks if agent in (t.get("assignees") or []) or t.get("claimed_by") == agent}
@@ -252,6 +296,9 @@ def split_messages(unread: list[dict[str, Any]], agent: str, board: Board,
             continue  # a handoff's request: the unit's place in the review queue wakes the reviewer, once the
             # tests pass and the batch is ready, and the message tells them where to look when they start
         tags = {t.strip().lower() for t in str(message.get("tags") or "").split(",") if t.strip()}
+        if (message.get("task_id") in design_waits and not from_owner and not tags & ACTION_TAGS
+                and agent not in design.designers(board.gates, message["task_id"])):
+            continue  # a plain note on work that waits for design: no run can use it yet, now or on the retry
         needed = from_owner or tags & ACTION_TAGS or message.get("task_id") in mine
         (wanted if needed else rest).append(message)
     return wanted, rest
