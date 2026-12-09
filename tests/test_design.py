@@ -197,6 +197,14 @@ class DesignUnitTest(unittest.TestCase):
         self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET})
         board.gates = {**GATES, "stand_ins": [{"agent": "avery", "roles": ["darwin"]}]}
         self.assertEqual(design.readiness(board, CHARTER).waits, {})
+        # The grant ran out after the target was filed: the target stands, and avery can't give another.
+        grant = {"agent": "avery", "roles": ["darwin"], "tasks": [], "until": "2026-11-23"}
+        board.gates = {**GATES, "stand_ins": [grant], "today": "2026-12-09"}
+        self.assertEqual(design.readiness(board, CHARTER).waits, {})
+        self.assertEqual(design.readiness(board, CHARTER).released, {"BUG-1": "2026-11-23T20:00:00Z"})
+        self.assertNotIn("avery", design.designers(board.gates, "BUG-1"))
+        board.gates = {**GATES, "stand_ins": [{**grant, "until": "2026-11-22"}], "today": "2026-12-09"}
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET})  # filed a day too late
 
     def test_the_detector_fails_on_warnings_and_counts_advisories(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -599,6 +607,30 @@ class DesignWorkflowTest(unittest.TestCase):
                 env={**os.environ, **darwin})
         self.assertEqual(again().returncode, 0)  # the target is in: now it is hers
         del taken
+
+    def test_a_stand_ins_target_still_lets_the_builder_claim_after_the_grant_expires(self) -> None:
+        from datetime import timedelta  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+        from softory import grants  # noqa: PLC0415
+        from softory.coordination import Coordination  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+        from softory.work import Board as RealBoard  # noqa: PLC0415
+
+        coord(self.root, "agent", "add", "--id", "avery", "--name", "Avery", "--role", "Designer", "--actor", "owner")
+        today = datetime.now(timezone.utc).date()
+        at_terminal(self.root, "standin", "add", "avery", "--for", "darwin", "--until", today.isoformat())
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "avery", "--keep",
+                env={**os.environ, **start(self.root, "avery")})  # filed while the grant stands
+        project = Project(self.root)
+        with mock.patch.object(grants, "today", return_value=(today + timedelta(days=1)).isoformat()):
+            board = RealBoard(project, Coordination(project.coordination_bin, self.root), reviews={})
+            self.assertNotIn("avery", design.designers(board.gates, bug))  # the grant has run out
+            self.assertIsNone(board.design.claim_refusal(bug, "jade"))  # and the builder may still claim
+            self.assertIn(bug, board.design.released)
 
     def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

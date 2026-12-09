@@ -135,16 +135,23 @@ def target_of(board: Any, task: dict[str, Any]) -> str | None:
     The name on a row is whatever ``--actor`` said, so a name alone releases nothing: the row, or the
     unit, counts only if the tracker's audit log shows it was written in a session of the role named
     (``board.in_session``). ``softory report`` and ``softory new`` write a designer's that way.
+    Whether the author was a designer is judged as of the day they wrote it.
     """
     shown = board.show(task["id"])
-    who = set(designers(board.gates, task["id"]))
+
+    def by_a_designer(who: Any, at: Any) -> bool:
+        # Whether ``who`` could say how UI should look on the day they wrote it. A stand-in's grant that has
+        # run out since stops what they file from then on; what they filed while it stood still counts.
+        day = str(at or "")[:10]
+        return who in designers({**board.gates, "today": day} if day else board.gates, task["id"])
+
     kinds = set((board.gates.get("ui_target") or {}).get("evidence_types") or [])
     rows = [str(r.get("created_at") or "") for r in live_evidence(shown.get("evidence") or [])
-            if str(r.get("evidence_type", "")).lower() in kinds and r.get("added_by") in who
+            if str(r.get("evidence_type", "")).lower() in kinds and by_a_designer(r.get("added_by"), r.get("created_at"))
             and board.in_session("evidence", str(r.get("id")))]
     if rows:
         return max(rows)
-    filed = shown.get("created_by") in who and board.in_session("task", task["id"])
+    filed = by_a_designer(shown.get("created_by"), shown.get("created_at")) and board.in_session("task", task["id"])
     return str(shown.get("created_at") or "") if filed else None
 
 
