@@ -13,6 +13,7 @@ the read-only files, is working around the owner on purpose, and the gate's
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -126,7 +127,10 @@ def remove_stand_in(project: Project, coord: Coordination, agent: str, roles: li
 # ---- proposals and approval ----------------------------------------------------------------------
 
 def _load_proposals(project: Project) -> list[dict[str, Any]]:
-    return state.read(project, "proposals.json", [])
+    # Read strictly, unlike softory's other state files: a file that is there and can't be read stops the
+    # command, so the next proposal can't replace the history with an empty list and start again at PROP-1.
+    path = project.state / "proposals.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
 
 
 def _save_proposals(project: Project, proposals: list[dict[str, Any]]) -> None:

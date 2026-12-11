@@ -744,6 +744,32 @@ class WorkflowTest(unittest.TestCase):
             os.umask(before)
         self.assertEqual(mode(fresh), 0o440)
 
+    def test_a_proposals_file_that_cannot_be_read_is_not_replaced(self) -> None:
+        from softory.project import Project  # noqa: PLC0415
+
+        softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Gold is away",
+                "--actor", "jade")
+        path = Project(self.root).state / "proposals.json"
+        path.write_text(path.read_text()[:-20])  # cut short: no longer JSON
+        kept = path.read_text()
+        again = softory(self.root, "propose", "waiver", "TASK-1", "--check", "review:peer", "--why", "Still away",
+                        "--actor", "jade", check=False)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(path.read_text(), kept)  # the history is still there to repair
+
+    def test_a_lock_that_cannot_be_taken_stops_a_caller_that_waits(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+        from softory import state  # noqa: PLC0415
+        from softory.project import Project  # noqa: PLC0415
+
+        project = Project(self.root)
+        with mock.patch.object(state.fcntl, "flock", side_effect=OSError(37, "No locks available")):
+            with self.assertRaises(OSError):
+                with state.locked(project, "closed.lock"):
+                    self.fail("ran without the lock")
+            with state.locked(project, "ship.lock", wait=False) as held:
+                self.assertFalse(held)  # a caller that doesn't wait is told, and does nothing
+
     def test_cleanup_waits_for_an_approval_that_is_between_its_decision_and_its_grant(self) -> None:
         import threading  # noqa: PLC0415
         from unittest import mock  # noqa: PLC0415

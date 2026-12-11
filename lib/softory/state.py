@@ -65,11 +65,14 @@ def rows(project: Project, name: str) -> list[dict[str, Any]]:
 @contextlib.contextmanager
 def locked(project: Project, name: str, wait: bool = True) -> Iterator[bool]:
     """Hold the lock file ``name`` for the block. With ``wait`` off, a lock someone else holds isn't
-    waited for: the block runs with False and must do nothing."""
+    waited for: the block runs with False and must do nothing. With ``wait`` on, a lock that can't be
+    taken raises, so nothing runs unserialized."""
     with path(project, name).open("w", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except OSError:
+            if wait:
+                raise
             yield False
             return
         try:
