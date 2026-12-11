@@ -52,8 +52,9 @@ class Board:
     def show(self, task_id: str) -> dict:
         return next(t for t in self.tasks if t["id"] == task_id)
 
-    def claimers(self, task_id: str) -> set[str]:
-        return {"jade"} if task_id in getattr(self, "started", set()) else set()
+    def claimers(self, task_id: str) -> set[tuple[str, str]]:
+        claims = getattr(self, "claims", {}).get(task_id, set())
+        return claims | ({("jade", "2026-11-23")} if task_id in getattr(self, "started", set()) else set())
 
     def in_session(self, kind: str, object_id: str) -> bool:  # the tracker's audit: written in its author's session
         return (kind, object_id) not in getattr(self, "outside", set())
@@ -109,9 +110,13 @@ class DesignUnitTest(unittest.TestCase):
                          ({"BUG-1": design.TARGET}, {"BUG-1": design.TARGET}, {}))
         self.assertIn("BUG-1 waits", both.claim_refusal("BUG-1", "jade"))
         self.assertIsNone(both.claim_refusal("BUG-1", "darwin"))
-        self.assertEqual(design.readiness(board, CHARTER).waits,
-                         {"BUG-1": design.TARGET, "BUG-3": design.TARGET, "TASK-8": design.TARGET})
-        self.assertEqual(design.readiness(board, CHARTER).targets_due("darwin"), ["BUG-1", "BUG-3", "TASK-8"])
+        ready = design.readiness(board, CHARTER)
+        self.assertEqual(ready.waits, {"BUG-1": design.TARGET, "BUG-3": design.TARGET, "TASK-6": design.TARGET,
+                                       "TASK-8": design.TARGET})
+        # TASK-6 is the designer's own: nobody owes it a target and he may claim it, but a builder may not.
+        self.assertEqual(ready.targets_due("darwin"), ["BUG-1", "BUG-3", "TASK-8"])
+        self.assertIsNone(ready.claim_refusal("TASK-6", "darwin"))
+        self.assertIn("TASK-6 waits", ready.claim_refusal("TASK-6", "jade"))
         self.assertEqual(design.readiness(board, CHARTER).targets_due("jade"), [])
         self.assertEqual(design.readiness(board, CHARTER).released, {
             "BUG-4": "2026-11-23T20:00:00Z", "BUG-5": "2026-11-23T19:00:00Z", "BUG-9": "2026-11-23T20:00:00Z"})
@@ -205,6 +210,34 @@ class DesignUnitTest(unittest.TestCase):
         self.assertNotIn("avery", design.designers(board.gates, "BUG-1"))
         board.gates = {**GATES, "stand_ins": [{**grant, "until": "2026-11-22"}], "today": "2026-12-09"}
         self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET})  # filed a day too late
+
+    def test_a_stand_ins_grant_has_a_first_and_a_last_day(self) -> None:
+        row = {"evidence_type": "design", "uri": "x.md", "added_by": "avery", "created_at": "2026-11-23T20:00:00Z"}
+        grant = {"agent": "avery", "roles": ["darwin"], "tasks": [], "until": "2026-11-23", "since": "2026-11-20"}
+        gates = lambda **more: {**GATES, "stand_ins": [{**grant, **more}], "today": "2026-12-09"}  # noqa: E731
+        # Evidence from before the grant was given doesn't count once the grant exists.
+        board = Board([{**unit("BUG-1", "todo", "unit:bug,ui"), "evidence": [row]}])
+        board.gates = gates(since="2026-11-24", until=None)
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-1": design.TARGET})
+        board.gates = gates()
+        self.assertEqual(design.readiness(board, CHARTER).waits, {})
+        # avery claimed while standing in and let it go blocked. The grant ran out: it was still a designer's
+        # claim, so the builder waits. A claim after the grant ran out is a builder's.
+        board = Board([unit("BUG-2", "blocked", "unit:bug,ui")])
+        board.gates = gates()
+        board.claims = {"BUG-2": {("avery", "2026-11-23")}}
+        self.assertEqual(design.readiness(board, CHARTER).waits, {"BUG-2": design.TARGET})
+        board.claims = {"BUG-2": {("avery", "2026-11-23"), ("avery", "2026-11-24")}}
+        self.assertEqual(design.readiness(board, CHARTER).waits, {})
+
+    def test_a_retracted_target_is_news_for_the_designer(self) -> None:
+        rows = [{"id": 7, "evidence_type": "design", "uri": "x.md", "added_by": "darwin",
+                 "created_at": "2026-11-23T20:00:00Z"},
+                {"id": 8, "evidence_type": "note", "uri": "softory-supersedes:7:wrong screen", "added_by": "darwin",
+                 "created_at": "2026-11-24T09:00:00Z"}]
+        ready = design.readiness(Board([{**unit("BUG-1", "todo", "unit:bug,ui"), "evidence": rows}]), CHARTER)
+        self.assertEqual((ready.waits, ready.target_due_since),
+                         ({"BUG-1": design.TARGET}, {"BUG-1": "2026-11-24T09:00:00Z"}))
 
     def test_the_detector_fails_on_warnings_and_counts_advisories(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -631,6 +664,27 @@ class DesignWorkflowTest(unittest.TestCase):
             self.assertNotIn("avery", design.designers(board.gates, bug))  # the grant has run out
             self.assertIsNone(board.design.claim_refusal(bug, "jade"))  # and the builder may still claim
             self.assertIn(bug, board.design.released)
+
+    def test_retracting_the_only_target_wakes_the_designer(self) -> None:
+        bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",
+                                 "--tags", "ui", "--type", "visual", "--actor", "quinn").stdout)["id"]
+        darwin = {**os.environ, **start(self.root, "darwin")}
+        note = self.root / "target.md"
+        note.write_text("Keep the full label.\n")
+        softory(self.root, "report", bug, str(note), "--type", "design", "--actor", "darwin", "--keep", env=darwin)
+        row = next(r for r in coord(self.root, "task", "show", bug)["data"]["evidence"]
+                   if r["evidence_type"] == "design")
+        due = lambda since: [i for r in json.loads(softory(  # noqa: E731
+            self.root, "pending", "darwin", "--retry-hours", "0", "--since", since, check=False).stdout)["reasons"]
+            if "design target" in r["why"] for i in r["ids"]]
+        time.sleep(1.1)  # records are stamped to the second
+        ran = datetime.now(timezone.utc).isoformat(timespec="seconds")  # Darwin ran after giving the target
+        time.sleep(1.1)
+        self.assertEqual(due(ran), [])
+        softory(self.root, "supersede", bug, str(row["id"]), "--reason", "wrong screen", "--actor", "quinn")
+        self.assertEqual(due(ran), [bug])  # the unit itself didn't change; the retraction did
+        claims = coord(self.root, "audit", "list", "--object-type", "task", "--object-id", bug, "--action", "create")
+        self.assertRegex(claims["data"][0]["created_at"], r"^\d{4}-\d\d-\d\d")  # the day softory reads for a claim
 
     def test_a_claim_names_this_projects_database_or_none(self) -> None:
         bug = json.loads(softory(self.root, "new", "bug", "--title", "Save button is cut off", "--lane", "frontend",

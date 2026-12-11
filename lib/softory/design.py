@@ -22,7 +22,7 @@ from typing import Any
 from .gate import with_stand_ins
 from .install import SKILL_ROOTS
 from .project import Project
-from .units import lane_of, live_evidence, parent_of, resolution_of, tags_of, unit_of
+from .units import SUPERSEDES, lane_of, live_evidence, parent_of, resolution_of, tags_of, unit_of
 
 LAUNCHER = "impeccable/scripts/impeccable"
 #: What the detector reads (Impeccable's hook list), so a backend diff on a ui task scans nothing.
@@ -56,10 +56,12 @@ class Readiness:
     waits: dict[str, str] = field(default_factory=dict)
     released: dict[str, str] = field(default_factory=dict)
     target_due_since: dict[str, str] = field(default_factory=dict)
+    own: set[str] = field(default_factory=set)  # in ``waits`` for a target, and assigned to designers only
 
     def targets_due(self, agent: str) -> list[str]:
         """The ui units waiting for a target that ``agent`` may give."""
-        return sorted(i for i, what in self.waits.items() if what == TARGET and agent in designers(self.gates, i))
+        return sorted(i for i, what in self.waits.items()
+                      if what == TARGET and i not in self.own and agent in designers(self.gates, i))
 
     def waits_of(self, agent: str) -> dict[str, str]:
         """What holds work back for ``agent``: every wait, less the targets ``agent`` may give. A unit
@@ -105,8 +107,11 @@ def readiness(board: Any, charter: dict[str, Any]) -> Readiness:
                 found.released[task["id"]] = max([at, *dropped])
             else:
                 found.waits[task["id"]] = TARGET
-                if dropped:
-                    found.target_due_since[task["id"]] = max(dropped)
+                if _designers_own(board, task):
+                    found.own.add(task["id"])
+                since = [*dropped, *_retracted_at(board, task)]  # either puts it on the designer's list
+                if since:
+                    found.target_due_since[task["id"]] = max(since)
         elif dropped:
             # Frontend work without the ui tag needs no target of its own, so the drop of the story's last
             # design is all that ended its wait.
@@ -128,6 +133,13 @@ def designers(gates: dict[str, Any], task_id: str | None = None) -> list[str]:
     return [*roles, *(r for r in ui.get("if_builder") or [] if r not in roles)]
 
 
+def _designer_on(gates: dict[str, Any], task_id: str, who: Any, at: Any) -> bool:
+    """Whether ``who`` could say how UI should look on the day ``at``. A stand-in's grant has a first and
+    a last day: what they filed or claimed inside it keeps its meaning, and nothing outside it gains one."""
+    day = str(at or "")[:10]
+    return who in designers({**gates, "today": day} if day else gates, task_id)
+
+
 def target_of(board: Any, task: dict[str, Any]) -> str | None:
     """When the unit got its target, or None. A designer's evidence row of a target type is one; so is a
     unit a designer filed, because the report already says what it should look like.
@@ -140,10 +152,7 @@ def target_of(board: Any, task: dict[str, Any]) -> str | None:
     shown = board.show(task["id"])
 
     def by_a_designer(who: Any, at: Any) -> bool:
-        # Whether ``who`` could say how UI should look on the day they wrote it. A stand-in's grant that has
-        # run out since stops what they file from then on; what they filed while it stood still counts.
-        day = str(at or "")[:10]
-        return who in designers({**board.gates, "today": day} if day else board.gates, task["id"])
+        return _designer_on(board.gates, task["id"], who, at)
 
     kinds = set((board.gates.get("ui_target") or {}).get("evidence_types") or [])
     rows = [str(r.get("created_at") or "") for r in live_evidence(shown.get("evidence") or [])
@@ -171,7 +180,7 @@ def _unstarted(board: Any, task: dict[str, Any]) -> bool:
     if task["status"] not in ("blocked", "in_progress"):
         return False
     claimed = board.claimers(task["id"])
-    by_builder = claimed - set(designers(board.gates, task["id"]))
+    by_builder = {who for who, day in claimed if not _designer_on(board.gates, task["id"], who, day)}
     return not by_builder and (task["status"] == "blocked" or bool(claimed))
 
 
@@ -180,14 +189,26 @@ def _builds_ui(task: dict[str, Any]) -> bool:
 
 
 def _needs_target(board: Any, task: dict[str, Any]) -> bool:
-    """A ui task or bug somebody other than a designer may build. Work assigned to designers only is the
-    design. Work a designer shares with a builder still needs its target before the builder starts: the
-    exception is for the designer who is scheduled or claims (``Readiness.waits_of``), not for the unit."""
+    """A ui task or bug. Whoever it is assigned to, a builder may not start it without a target: the
+    tracker lets someone who isn't assigned claim. The exception is for the designer who is scheduled or
+    claims (``Readiness.waits_of``), not for the unit."""
     tags = set((board.gates.get("ui_target") or {}).get("tags") or [])
-    if unit_of(task, board.gates) not in ("task", "bug") or not tags & set(tags_of(task)):
-        return False
+    return unit_of(task, board.gates) in ("task", "bug") and bool(tags & set(tags_of(task)))
+
+
+def _designers_own(board: Any, task: dict[str, Any]) -> bool:
+    """Assigned to designers only: their build is the design, so nobody owes it a target."""
     assigned = set(task.get("assignees") or [])
-    return not assigned or bool(assigned - set(designers(board.gates, task["id"])))
+    return bool(assigned) and assigned <= set(designers(board.gates, task["id"]))
+
+
+def _retracted_at(board: Any, task: dict[str, Any]) -> list[str]:
+    """When a target on the unit was retracted. Retracting adds a marker row and stamps nothing else."""
+    rows = board.show(task["id"]).get("evidence") or []
+    kinds = target_types(board.gates)
+    targets = {str(r.get("id")) for r in rows if str(r.get("evidence_type", "")).lower() in kinds}
+    return [str(r.get("created_at") or "") for r in rows
+            if (m := SUPERSEDES.match(str(r.get("uri", "")))) and m.group(1) in targets]
 
 
 def detector(project: Project) -> Path | None:

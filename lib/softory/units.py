@@ -25,14 +25,14 @@ FOUND_STAGES = ("build", "verify", "review", "acceptance", "staging", "productio
 # Evidence types that mean code was delivered. A review record holds reports, not code.
 CODE_EVIDENCE = ("commit", "pr", "pull_request", "merge")
 _TASK_ID = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9._]+)+$")
-_SUPERSEDES = re.compile(r"^softory-supersedes:(\d+)\b")
+SUPERSEDES = re.compile(r"^softory-supersedes:(\d+)\b")
 
 
 def live_evidence(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Evidence rows that no later ``softory-supersedes:<id>`` row retracts, and not those markers themselves."""
     rows = rows or []
-    gone = {m.group(1) for row in rows if (m := _SUPERSEDES.match(str(row.get("uri", ""))))}
-    return [row for row in rows if str(row.get("id")) not in gone and not _SUPERSEDES.match(str(row.get("uri", "")))]
+    gone = {m.group(1) for row in rows if (m := SUPERSEDES.match(str(row.get("uri", ""))))}
+    return [row for row in rows if str(row.get("id")) not in gone and not SUPERSEDES.match(str(row.get("uri", "")))]
 
 
 def code_evidence_types(task: dict[str, Any]) -> list[str]:
