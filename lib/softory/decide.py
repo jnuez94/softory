@@ -8,43 +8,30 @@ carries on.
 
 from __future__ import annotations
 
-import fcntl
-import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
+from . import state
 from .coordination import Coordination
 from .errors import SoftoryError
 from .owner import record_decision
 from .project import Project
-from .runstate import state_dir
 
 
 def _load(project: Project, name: str) -> dict[str, Any]:
-    try:
-        return json.loads((state_dir(project) / name).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _save(project: Project, name: str, data: dict[str, Any]) -> None:
-    (state_dir(project) / name).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return state.read(project, name)
 
 
 @contextmanager
 def _editing(project: Project, name: str) -> Iterator[dict[str, Any]]:
     """Read, change, and write one state file under an exclusive lock, so concurrent roles don't lose rows."""
-    with (state_dir(project) / f"{name}.lock").open("w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with state.locked(project, f"{name}.lock"):
+        data = _load(project, name)
         try:
-            data = _load(project, name)
-            try:
-                yield data
-            finally:  # keep what was already done, even if a later row failed
-                _save(project, name, data)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            yield data
+        finally:  # keep what was already done, even if a later row failed
+            state.write(project, name, data, sort_keys=True)
 
 
 def _now() -> datetime:
@@ -187,8 +174,7 @@ def close_as_told(project: Project, coord: Coordination, escalation: dict[str, A
 
 def note_on_behalf(project: Project, row: dict[str, Any]) -> None:
     """Log what a role recorded as the owner's word that changed more than a record, for the owner's digest."""
-    with (state_dir(project) / "on-behalf.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps({"at": _now().isoformat(timespec="seconds"), **row}) + "\n")
+    state.append(project, "on-behalf.jsonl", {"at": _now().isoformat(timespec="seconds"), **row})
 
 
 def recent_on_behalf(project: Project, hours: float = 24) -> list[dict[str, Any]]:
@@ -203,16 +189,11 @@ def _tell(coord: Coordination, sender: str, recipient: str | None, message_id: s
 
 def _recent(project: Project, name: str, hours: float) -> list[dict[str, Any]]:
     since = _now() - timedelta(hours=hours)
-    try:
-        lines = (state_dir(project) / name).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
     rows = []
-    for line in lines:
+    for row in state.rows(project, name):
         try:
-            row = json.loads(line)
             if datetime.fromisoformat(row["at"]) >= since:
                 rows.append(row)
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue
     return rows

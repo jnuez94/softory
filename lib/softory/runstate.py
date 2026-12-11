@@ -6,12 +6,12 @@ harness that may write the workspace may write.
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import state as files
 from .project import Project
 
 
@@ -28,10 +28,7 @@ def now() -> datetime:
 # ---- pause ------------------------------------------------------------------------------------
 
 def paused(project: Project) -> dict[str, Any]:
-    try:
-        return json.loads((state_dir(project) / "paused.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return files.read(project, "paused.json")
 
 
 def is_paused(project: Project, role: str) -> str | None:
@@ -57,7 +54,7 @@ def pause(project: Project, role: str | None, reason: str, actor: str) -> dict[s
         state["allow"] = grants
     else:
         state.pop("allow", None)
-    (state_dir(project) / "paused.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    files.write(project, "paused.json", state)
     return {"paused": state}
 
 
@@ -73,7 +70,7 @@ def resume(project: Project, role: str | None, confirm: Any, task: str | None = 
         named = roles or ["*"]
         confirm(f"While the pause holds, let {', '.join(named)} work on {task} only?")
         state.setdefault("allow", []).append({"task": task, "roles": named, "at": now().isoformat(timespec="seconds")})
-        (state_dir(project) / "paused.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        files.write(project, "paused.json", state)
         return {"paused": state}
     key = role or "all"
     if key not in state:
@@ -82,7 +79,7 @@ def resume(project: Project, role: str | None, confirm: Any, task: str | None = 
     state.pop(key)
     if not any(k for k in state if k != "allow"):
         state.pop("allow", None)  # nothing paused, so the scoped resumes have done their job
-    (state_dir(project) / "paused.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    files.write(project, "paused.json", state)
     return {"paused": state}
 
 
@@ -100,16 +97,7 @@ def scope_for(project: Project, role: str) -> set[str] | None:
 
 def all_runs(project: Project) -> list[dict[str, Any]]:
     """Every run the runner logged, oldest first."""
-    path = state_dir(project) / "runs.jsonl"
-    if not path.is_file():
-        return []
-    rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return rows
+    return files.rows(project, "runs.jsonl")
 
 
 def runs_today(project: Project, role: str) -> list[dict[str, Any]]:
@@ -147,8 +135,7 @@ def note_start(project: Project, role: str, session: str) -> None:
     if os.environ.get(RUNNER_ENV) or _runner_holds(project, role):
         return
     row = {"at": now().isoformat(timespec="seconds"), "role": role, "session": session}
-    with (state_dir(project) / "manual-starts.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps(row) + "\n")
+    files.append(project, "manual-starts.jsonl", row)
 
 
 def _runner_holds(project: Project, role: str) -> bool:
@@ -164,13 +151,8 @@ def manual_starts(project: Project, hours: float = 24) -> list[dict[str, Any]]:
     """Sessions started outside the runner in the last ``hours``."""
     since = now().timestamp() - hours * 3600
     rows = []
-    try:
-        lines = (state_dir(project) / "manual-starts.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    for line in lines:
+    for row in files.rows(project, "manual-starts.jsonl"):
         try:
-            row = json.loads(line)
             if datetime.fromisoformat(row["at"]).timestamp() >= since:
                 rows.append(row)
         except (ValueError, KeyError, TypeError):

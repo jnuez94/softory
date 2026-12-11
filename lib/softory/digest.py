@@ -11,13 +11,12 @@ goes once a day per item. With no paging command, the digest still lands in
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import owner as owners
+from . import owner as owners, state
 from . import clutter, decide, feasibility, team, usage, watch
 from .coordination import Coordination
 from .project import Project
@@ -185,7 +184,7 @@ def page_due(project: Project, coord: Coordination, charter: dict[str, Any], clo
               "; ".join(r["text"] for r in (found["urgent"] + found["digest"])[:5]), found["file"], digest_day=day)
         sent["digest"] = day
         out.append("digest")
-    (state_dir(project) / "pages.json").write_text(json.dumps(sent, indent=2) + "\n", encoding="utf-8")
+    state.write(project, "pages.json", sent)
     return out
 
 
@@ -197,10 +196,7 @@ def _quiet(clock: datetime, hours: list[int] | None) -> bool:
 
 
 def _sent(project: Project) -> dict[str, str]:
-    try:
-        return json.loads((state_dir(project) / "pages.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return state.read(project, "pages.json")
 
 
 def _page(project: Project, coord: Coordination, charter: dict[str, Any], title: str, body: str, file: str,

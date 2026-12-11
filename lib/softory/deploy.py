@@ -8,14 +8,13 @@ passed at its commit, and production deploys only a closed release, by the owner
 
 from __future__ import annotations
 
-import json
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import closed, coverage, gitlocal, verify, verifyenv
+from . import closed, coverage, gitlocal, state, verify, verifyenv
 from .coordination import Coordination
 from .errors import SoftoryError
 from .gitlocal import git
@@ -47,22 +46,8 @@ def problems(charter: dict[str, Any]) -> list[str]:
     return found
 
 
-def log_path(project: Project) -> Path:
-    return project.state / "deploys.jsonl"
-
-
 def history(project: Project) -> list[dict[str, Any]]:
-    try:
-        lines = log_path(project).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    rows = []
-    for line in lines:
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return rows
+    return state.rows(project, "deploys.jsonl")
 
 
 def _definition(target: dict[str, Any]) -> dict[str, Any]:
@@ -113,8 +98,7 @@ def run(project: Project, coord: Coordination, charter: dict[str, Any], name: st
         row = {"target": name, "commit": sha, "passed": outcome["passed"], "stage": outcome["stage"], "by": actor,
                "release": release, "ran": _definition(target), "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "log": outcome["log"]}
-        with log_path(project).open("a", encoding="utf-8") as out:  # inside the lock: rows are in the order run
-            out.write(json.dumps(row) + "\n")
+        state.append(project, "deploys.jsonl", row)  # inside the lock: rows are in the order run
     if release:
         verdict = "pass" if outcome["passed"] else "fail"
         coord.run("evidence", "add", "--task", release, "--uri", f"softory-deploy:{name}:{verdict}:{sha}",

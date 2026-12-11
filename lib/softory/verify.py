@@ -24,15 +24,13 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import design, leaks, verifyenv
+from . import design, leaks, procs, state, verifyenv
 from .coordination import Coordination
 from .errors import SoftoryError
 from .gate import builders, with_stand_ins
@@ -54,10 +52,7 @@ def ledger_path(project: Project) -> Path:
 
 
 def ledger(project: Project) -> dict[str, Any]:
-    try:
-        return json.loads(ledger_path(project).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return state.read(project, "verified.json")
 
 
 def settings_key(settings: dict[str, Any]) -> str:
@@ -188,8 +183,7 @@ def run(project: Project, coord: Coordination, charter: dict[str, Any], task_id:
         if not entry["designs"]:
             del entry["designs"]
         entries[sha] = entry
-        ledger_path(project).parent.mkdir(parents=True, exist_ok=True)
-        ledger_path(project).write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        state.write(project, "verified.json", entries, sort_keys=True)
     verdict = "pass" if passed else ("setup-fail" if outcome["stage"] == "setup" else "fail")
     coord.run("evidence", "add", "--task", task_id, "--uri", f"softory-verify:{verdict}:{sha}",
               "--type", "test", "--actor", actor)
@@ -231,7 +225,7 @@ def _reuse(project: Project, coord: Coordination, charter: dict[str, Any], task:
             entry.setdefault("designs", {})[task_id] = {"passed": found["passed"], "detail": found["detail"],
                                                         "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             entries[sha] = entry
-            ledger_path(project).write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            state.write(project, "verified.json", entries, sort_keys=True)
     elif not (current(project, charter, sha) or {}).get("passed"):
         return None  # read again just before answering: a retest that failed since isn't answered with the old pass
     passed = found is None or bool(found["passed"])
@@ -273,7 +267,7 @@ def run_at(project: Project, charter: dict[str, Any], sha: str, label: str, acto
                         "exit": outcome["code"], "command": settings["command"], "setup": settings.get("setup") or "",
                         "by": actor, "stage": outcome["stage"], "settings": settings_key(settings),
                         "at": outcome["started"].isoformat(timespec="seconds"), "log": outcome["log"]}
-        ledger_path(project).write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        state.write(project, "verified.json", entries, sort_keys=True)
     return entries[sha]
 
 
@@ -355,30 +349,9 @@ def _shell(command: str, cwd: Path, timeout: float, extra: dict[str, str] | None
         output, _ = run.communicate(timeout=timeout)
         return run.returncode, output
     except subprocess.TimeoutExpired:
-        for sign, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
-            try:
-                os.killpg(run.pid, sign)
-            except ProcessLookupError:
-                break
-            try:
-                run.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                continue
-            if not _group_alive(run.pid):
-                break
+        procs.stop_group(run.pid, 5, run)
         output, _ = run.communicate()
-        ends = time.monotonic() + 5
-        while _group_alive(run.pid) and time.monotonic() < ends:  # killed children still being reaped
-            time.sleep(0.05)
         return 124, f"{output}\n(timed out)"
-
-
-def _group_alive(group: int) -> bool:
-    try:
-        os.killpg(group, 0)
-    except OSError:
-        return False
-    return True
 
 
 def changed_files(root: Path, base: str, sha: str, inherited: list[str] | None = None) -> list[str] | None:

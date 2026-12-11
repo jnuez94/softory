@@ -10,14 +10,12 @@ the budget counts. Nothing here edits the database.
 
 from __future__ import annotations
 
-import json
 import os
-import signal
 import subprocess
 import sys
 from typing import Any
 
-from . import attended
+from . import attended, procs, state
 from . import charter as charters
 from . import backups, decide, digest, feasibility, parents, perms, recovery, runprompt, sessions, usage, watch, work
 from .runstate import RUNNER_ENV, allowed_tasks, budget, is_paused, limits_for, now, state_dir
@@ -37,7 +35,7 @@ def tick(project: Project, coord: Coordination, dry_run: bool = False) -> dict[s
     if charter["run"].get("mode") == "attended":
         report["attended"] = attended.surface() or "unavailable: install tmux"
     if not dry_run:  # doctor reads this to tell a loaded scheduler from one that never fires
-        (state_dir(project) / "last-tick.json").write_text(json.dumps({"at": report["at"]}) + "\n", encoding="utf-8")
+        state.write(project, "last-tick.json", {"at": report["at"]}, indent=None)
     if not dry_run:
         report["recovered"] = recovery.sweep(project, coord, charter)
         report["defaulted"] = decide.apply_due(project, coord, charter)
@@ -228,8 +226,7 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
            "prompt_chars": len(text), "reasons": reasons}
     if coord:  # what the run changed besides bookkeeping; 0 means a run that bought nothing
         row["changes"] = usage.changes_since(coord, role, cursor)
-    with (state_dir(project) / "runs.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps(row) + "\n")
+    state.append(project, "runs.jsonl", row)
     return {"ran": True, **row}
 
 
@@ -245,21 +242,7 @@ STOP_GRACE = 30.0
 def _stop(child: subprocess.Popen, grace: float = STOP_GRACE) -> None:
     """Stop a timed-out harness and everything it started, and wait until it has. Its claims go back to todo
     only after this, so a harness that ignores SIGTERM can't keep editing a task another run may claim."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(child.pid, sig)
-        except ProcessLookupError:
-            break  # the whole group is gone
-        try:
-            child.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            continue  # still running: kill it
-        if sig == signal.SIGTERM:  # the harness exited; take down anything it left running in its group
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        break
+    procs.stop_group(child.pid, grace, child)
     child.wait()
 
 
@@ -329,10 +312,7 @@ def scheduler_state(project: Project) -> dict[str, Any]:
         listed = subprocess.CompletedProcess(["crontab"], 1, "", "")
     cron = listed.returncode == 0 and any(str(project.root) in line and " run" in line
                                           for line in listed.stdout.splitlines() if not line.lstrip().startswith("#"))
-    try:
-        last = json.loads((state_dir(project) / "last-tick.json").read_text(encoding="utf-8")).get("at")
-    except (OSError, json.JSONDecodeError):
-        last = None
+    last = state.read(project, "last-tick.json").get("at")
     return {"label": label, "launchd_loaded": launchd, "cron": cron, "loaded": bool(launchd or cron), "last_tick": last}
 
 

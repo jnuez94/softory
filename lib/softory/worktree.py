@@ -51,7 +51,7 @@ def link(project: Project, path: Path, share: list[str] | None = None) -> dict[s
     for relative in shared:
         if not (project.root / relative).exists() or gitlocal.tracked_under(project.root, relative):
             raise SoftoryError(f"{relative} must be an untracked path in the main checkout", "invalid_arguments")
-    _unslash_exclude_patterns(project, shared)
+    _hide_shared(project, shared)
     linked, kept = [], []
     for relative in [*installed_paths(project), *shared]:
         source, target = project.root / relative, worktree / relative
@@ -69,18 +69,13 @@ def link(project: Project, path: Path, share: list[str] | None = None) -> dict[s
     return {"worktree": str(worktree), "linked": linked, "already_present": kept, "git_status_changes": visible}
 
 
-def _unslash_exclude_patterns(project: Project, shared: list[str]) -> None:
-    """A trailing slash matches only directories, and a symlink isn't one.
-
-    Installs from before ``link`` existed wrote ``/.agents/softory/``; rewrite
-    those patterns so they also hide the symlinks, and hide shared paths too.
-    """
+def _hide_shared(project: Project, shared: list[str]) -> None:
+    """Add the shared paths to the patterns git ignores, so their links don't show as changes."""
     with project.settings_lock():
         manifest = project.manifest()
         patterns = manifest["exclude_patterns"]
-        fixed = [p.rstrip("/") if not p.endswith("*") else p for p in patterns]
-        fixed += [f"/{relative}" for relative in shared if f"/{relative}" not in fixed]
-        if fixed != patterns:
-            gitlocal.write_exclude_block(project.root, fixed)
-            manifest["exclude_patterns"] = fixed
+        added = [f"/{relative}" for relative in shared if f"/{relative}" not in patterns]
+        if added:
+            manifest["exclude_patterns"] = patterns + added
+            gitlocal.write_exclude_block(project.root, manifest["exclude_patterns"])
             project.save_manifest(manifest)

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.15] - 2026-12-11
+
+Cleanup. Nothing a role or the owner does changes; fewer lines of code and tests.
+
+- **Code for softory versions nobody runs is gone.** The installer no longer moves state that 0.5.3 and older kept inside `.agents/softory`, and `softory link` no longer rewrites ignore patterns written before `link` existed. The one install, Tablet, runs 0.6.6. A project still on 0.5.3 or older installs 0.6.14 first.
+- **One place reads and writes softory's state files.** `lib/softory/state.py` holds the five things every file under `.coordination/softory` needs: read a document, write it, add a row to a log, read a log, and hold a lock. It replaces about 25 inline copies and five separate lock helpers. File names, formats and lock files are the same, so an upgrade needs nothing. Every document write now replaces the file whole, as the closed ledger and the proposals did, so a reader never sees half a file.
+- **One way to stop a process group.** `lib/softory/procs.py` replaces the three copies in the runner, the attended windows and `softory verify`. All three now do the same thing: SIGTERM, wait for the whole group, SIGKILL, wait again. One difference in timing: when a timed-out harness exits on SIGTERM but leaves a child running, the child gets what is left of the 30 seconds before it is killed, where it was killed at once.
+
+Left alone: stand-ins kept in the 0.1 `{agent: [roles]}` form, which an upgraded project can still hold, the session files under `sessions/`, which are read by path, and the missing-file guards for installs before 0.3.1, which are one line each.
+
 ## [0.6.14] - 2026-12-09
 
 Four gaps in 0.6.13's design wait, found in review after it merged. Each is a few lines.

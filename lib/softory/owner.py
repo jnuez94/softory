@@ -13,7 +13,6 @@ the read-only files, is working around the owner on purpose, and the gate's
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -22,7 +21,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Iterator
 
-from . import grants, ops, verify
+from . import grants, ops, state, verify
 from .coordination import Coordination
 from .errors import SoftoryError
 from .project import Project
@@ -128,19 +127,14 @@ def remove_stand_in(project: Project, coord: Coordination, agent: str, roles: li
 # ---- proposals and approval ----------------------------------------------------------------------
 
 def _load_proposals(project: Project) -> list[dict[str, Any]]:
-    path = project.proposals_path()
-    if not path.is_file():
-        return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    # Read strictly, unlike softory's other state files: a file that is there and can't be read stops the
+    # command, so the next proposal can't replace the history with an empty list and start again at PROP-1.
+    path = project.state / "proposals.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
 
 
 def _save_proposals(project: Project, proposals: list[dict[str, Any]]) -> None:
-    """Replace the file whole. ``proposals`` reads it without the lock, and the digest reads it before the
-    runner starts any role: a reader sees the old list or the new one, and a write that dies leaves the old."""
-    path = project.proposals_path()
-    fresh = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fresh.write_text(json.dumps(proposals, indent=2) + "\n", encoding="utf-8")
-    os.replace(fresh, path)
+    state.write(project, "proposals.json", proposals)
 
 
 @contextmanager
@@ -148,9 +142,7 @@ def _editing_proposals(project: Project) -> Iterator[list[dict[str, Any]]]:
     """Read, change, and write the proposals under one lock. A role proposing, the owner approving, and the
     runner's digest run in separate processes: without the lock each could write back a list the other
     had since added to. What was changed before an error is kept."""
-    project.state.mkdir(parents=True, exist_ok=True)
-    with (project.state / "proposals.lock").open("w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with state.locked(project, "proposals.lock"):
         rows = _load_proposals(project)
         try:
             yield rows

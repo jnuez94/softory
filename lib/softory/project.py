@@ -198,10 +198,6 @@ class Project:
     def save_manifest(self, manifest: dict[str, Any]) -> None:
         write_protected(self.bundle / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
-    def proposals_path(self) -> Path:
-        """Changes agents propose for the owner to approve. Proposing grants nothing."""
-        return self.state / "proposals.json"
-
     def integrity_changes(self) -> list[str] | None:
         """Protected files that differ from the install, or None for an install from before 0.3.0."""
         manifest = self.manifest()

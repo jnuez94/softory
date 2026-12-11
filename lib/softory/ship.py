@@ -15,15 +15,13 @@ priority 1 bug, so nobody builds on a broken base without knowing.
 
 from __future__ import annotations
 
-import fcntl
-import json
 import shutil
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import closed, deploy, verify, verifyenv
+from . import closed, deploy, state, verify, verifyenv
 from .coordination import Coordination
 from .errors import SoftoryError
 from .gitlocal import commit as gitlocal_commit
@@ -35,20 +33,12 @@ from .watch import parse_time
 AUTHOR = ["-c", "user.name=softory", "-c", "user.email=softory@localhost"]
 
 
-def ledger_path(project: Project) -> Path:
-    return project.state / "merged.json"
-
-
 def ledger(project: Project) -> dict[str, Any]:
-    try:
-        return json.loads(ledger_path(project).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return state.read(project, "merged.json")
 
 
 def _save(project: Project, data: dict[str, Any]) -> None:
-    ledger_path(project).parent.mkdir(parents=True, exist_ok=True)
-    ledger_path(project).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    state.write(project, "merged.json", data, sort_keys=True)
 
 
 def _now() -> str:
@@ -157,10 +147,8 @@ def ship(project: Project, coord: Coordination, charter: dict[str, Any], dry_run
     base = charter["git"]["base"]
     if head(project, base) is None:
         raise SoftoryError(f"The base branch {base} doesn't exist; set git.base in the charter", "configuration_error")
-    with (project.state / "ship.lock").open("w", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    with state.locked(project, "ship.lock", wait=False) as mine:
+        if not mine:
             return {"skipped": "another softory ship is running"}
         report: dict[str, Any] = {"base": base}
         if dry_run:
