@@ -18,7 +18,7 @@ from typing import Any
 from . import attended, procs, state
 from . import charter as charters
 from . import backups, decide, digest, feasibility, parents, perms, recovery, runprompt, sessions, usage, watch, work
-from .runstate import RUNNER_ENV, allowed_tasks, budget, is_paused, limits_for, now, state_dir
+from .runstate import RUNNER_ENV, all_runs, allowed_tasks, budget, is_paused, limits_for, now, pause, state_dir
 from .coordination import Coordination
 from .errors import SoftoryError
 from .project import Project
@@ -182,6 +182,7 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
     out_path = logs / f"{pid_name or role}-{started.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.out"  # one per run
     child: subprocess.Popen | None = None
     stopped = not watched  # an attended run says whether its window left nothing running
+    failure = None  # why the harness never started, if it didn't
     env = {**_clean_env(), RUNNER_ENV: "1", SOFTORY_ROLE: role}  # sessions it starts aren't logged as manual
     if session:
         env[SESSION_ENV] = session
@@ -194,6 +195,8 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
                                              lambda: bool(session) and _ended(coord, session), outcome)
             finally:
                 stopped = bool(outcome.get("stopped"))  # set even when Ctrl-C cut the run short
+            if code == 127:
+                failure = "the window opened but never ran the harness"
         else:
             with out_path.open("w", encoding="utf-8") as out:
                 child = subprocess.Popen(command, cwd=project.root, env=env, start_new_session=True,  # noqa: S603
@@ -207,7 +210,7 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
                     _stop(child)
                     raise
     except (FileNotFoundError, SoftoryError) as error:  # no harness, or no window to open it in
-        code, stopped = 127, True
+        code, stopped, failure = 127, True, str(error)
         print(f"softory: {error}", file=sys.stderr)
     finally:
         if (child is not None and child.poll() is None) or not stopped:
@@ -226,8 +229,25 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
            "prompt_chars": len(text), "reasons": reasons}
     if coord:  # what the run changed besides bookkeeping; 0 means a run that bought nothing
         row["changes"] = usage.changes_since(coord, role, cursor)
+    if failure:
+        row["error"] = failure
     state.append(project, "runs.jsonl", row)
+    if failure:
+        _pause_after_failed_starts(project, failure)
     return {"ran": True, **row}
+
+
+#: Runs in a row, across roles, that never started before the runner pauses itself.
+FAILED_STARTS = 3
+
+
+def _pause_after_failed_starts(project: Project, error: str) -> None:
+    """Stop retrying a harness that can't start. The cause is the machine's (Terminal refused, no harness on
+    PATH), so the next tick fails the same way and each try uses up a run of the role's day. The pause is the
+    ordinary one: the digest shows it with the error, and ``softory resume`` lifts it."""
+    last = all_runs(project)[-FAILED_STARTS:]
+    if len(last) == FAILED_STARTS and all(row.get("exit") == 127 for row in last) and not is_paused(project, "all"):
+        pause(project, None, f"{FAILED_STARTS} runs in a row couldn't start: {error}", "softory")
 
 
 def _ended(coord: Coordination, session: str) -> bool:

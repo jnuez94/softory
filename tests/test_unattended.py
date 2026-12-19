@@ -433,6 +433,25 @@ class UnattendedTest(unittest.TestCase):
         found = json.loads(softory(self.root, "digest").stdout)
         self.assertEqual([row["key"] for row in found["urgent"]], ["budget-jade"])
 
+    def test_the_runner_pauses_itself_when_runs_keep_failing_to_start(self) -> None:
+        self.approve({"run": {"roles": ["jade"], "harnesses": {"fake": ["no-such-harness-binary"]}},
+                      "models": {"jade": {"harness": "fake", "model": "m1"}}})
+        log = self.root / ".coordination/softory/runs.jsonl"
+        earlier = {"role": "gold", "started": "2026-01-01T00:00:00+00:00", "minutes": 0}
+        log.write_text("".join(json.dumps({**earlier, "exit": code}) + "\n" for code in (127, 127, 3)))
+        ran = json.loads(softory(self.root, "run-role", "jade").stdout)  # a run that started came between
+        self.assertEqual(ran["exit"], 127)
+        self.assertIn("no-such-harness-binary", ran["error"])
+        self.assertFalse((self.root / ".coordination/softory/paused.json").is_file())
+        log.write_text("".join(json.dumps({**earlier, "exit": 127}) + "\n" for _ in range(2)))
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend", "--title", "Sort", "--actor", "quinn")
+        softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")
+        self.assertEqual(json.loads(softory(self.root, "run-role", "jade").stdout)["exit"], 127)
+        why = json.loads(softory(self.root, "run", "--dry-run").stdout)["skipped"]["jade"]
+        self.assertIn("3 runs in a row couldn't start", why)
+        self.assertIn("no-such-harness-binary", why)
+        self.assertIn("couldn't start", softory(self.root, "digest").stdout)
+
     def test_a_task_past_its_review_cap_stops_and_goes_to_the_owner(self) -> None:
         self.approve({"task_caps": {"review_rounds": 2}})
         sha = self.commit("web/a.js", "x\n")
