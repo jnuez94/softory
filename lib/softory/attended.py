@@ -59,7 +59,7 @@ def run(project: Project, role: str, command: list[str], env: dict[str, str], ou
     ``outcome["stopped"]`` says the same even when the run is interrupted and this raises.
 
     ``finished`` says whether the role has ended its session. 124 means the time limit stopped it, 129 that
-    the window closed, and 127 that it never ran.
+    the window closed, and 127 with ``outcome["never_ran"]`` that it never ran.
     """
     where = surface()
     if where is None:
@@ -101,7 +101,7 @@ def run(project: Project, role: str, command: list[str], env: dict[str, str], ou
             if exit_file.is_file():
                 code = _exit_code(exit_file)  # the harness exited
             elif pid is None and time.monotonic() - began > START_WAIT:
-                code = 127  # the window never ran the script
+                code, outcome["never_ran"] = 127, True  # the window never ran the script
             elif pid is not None and not _alive(pid):
                 code = 129  # the owner closed the window, or tmux lost it
             elif finished():

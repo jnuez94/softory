@@ -18,7 +18,7 @@ from typing import Any
 from . import attended, procs, state
 from . import charter as charters
 from . import backups, decide, digest, feasibility, parents, perms, recovery, runprompt, sessions, usage, watch, work
-from .runstate import RUNNER_ENV, all_runs, allowed_tasks, budget, is_paused, limits_for, now, pause, state_dir
+from .runstate import RUNNER_ENV, all_runs, allowed_tasks, budget, is_paused, limits_for, now, pause, paused, state_dir
 from .coordination import Coordination
 from .errors import SoftoryError
 from .project import Project
@@ -195,7 +195,7 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
                                              lambda: bool(session) and _ended(coord, session), outcome)
             finally:
                 stopped = bool(outcome.get("stopped"))  # set even when Ctrl-C cut the run short
-            if code == 127:
+            if outcome.get("never_ran"):  # not a harness that ran and exited 127
                 failure = "the window opened but never ran the harness"
         else:
             with out_path.open("w", encoding="utf-8") as out:
@@ -231,9 +231,10 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
         row["changes"] = usage.changes_since(coord, role, cursor)
     if failure:
         row["error"] = failure
-    state.append(project, "runs.jsonl", row)
-    if failure:
-        _pause_after_failed_starts(project, failure)
+    with state.locked(project, "runs.lock"):  # roles run side by side: no other row lands before the check
+        state.append(project, "runs.jsonl", row)
+        if failure:
+            _pause_after_failed_starts(project, failure)
     return {"ran": True, **row}
 
 
@@ -246,7 +247,9 @@ def _pause_after_failed_starts(project: Project, error: str) -> None:
     PATH), so the next tick fails the same way and each try uses up a run of the role's day. The pause is the
     ordinary one: the digest shows it with the error, and ``softory resume`` lifts it."""
     last = all_runs(project)[-FAILED_STARTS:]
-    if len(last) == FAILED_STARTS and all(row.get("exit") == 127 for row in last) and not is_paused(project, "all"):
+    if len(last) < FAILED_STARTS or not all(row.get("error") for row in last):  # only starts that failed carry one
+        return
+    if not is_paused(project, "all") or paused(project).get("allow"):  # a scoped resume would keep retrying
         pause(project, None, f"{FAILED_STARTS} runs in a row couldn't start: {error}", "softory")
 
 

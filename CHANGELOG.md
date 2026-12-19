@@ -4,7 +4,7 @@
 
 One fix from Tablet's feedback notes 68, 69 and 71.
 
-- **The runner stops retrying a harness that can't start.** When three runs in a row, across roles, never start (exit 127: Terminal refused to open a window, or the harness isn't installed), the runner pauses every role, with the error as the reason. It is the ordinary pause: the digest shows it and `softory resume` lifts it once the cause is fixed. A failed start now also records its error in `runs.jsonl`. In Tablet, macOS denied the runner control of Terminal (error -1743) from 5 to 11 December: the runner tried 1,702 times, about 244 a day, and used up every role's daily runs within four hours each day, until someone paused it by hand.
+- **The runner stops retrying a harness that can't start.** When three runs in a row, across roles, never start (exit 127: Terminal refused to open a window, or the harness isn't installed), the runner pauses every role, with the error as the reason. It is the ordinary pause: the digest shows it and `softory resume` lifts it once the cause is fixed. A failed start now also records its error in `runs.jsonl`. Only those rows count: a harness that ran and itself exited 127 ends the streak. The pause also ends any `softory resume --task` grant, which would otherwise keep the retries going, and each run's row is added and checked under one lock (`runs.lock`), since roles run side by side. In Tablet, macOS denied the runner control of Terminal (error -1743) from 5 to 11 December: the runner tried 1,702 times, about 244 a day, and used up every role's daily runs within four hours each day, until someone paused it by hand.
 
 ## [0.6.15] - 2026-12-11
 
