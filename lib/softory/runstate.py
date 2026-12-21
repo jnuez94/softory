@@ -45,16 +45,17 @@ def allowed_tasks(project: Project, role: str) -> set[str]:
 
 def pause(project: Project, role: str | None, reason: str, actor: str) -> dict[str, Any]:
     """Anyone may stop the runner; it fails safe."""
-    state = paused(project)
-    state[role or "all"] = f"{reason} ({actor}, {now().isoformat(timespec='seconds')})"
-    # A new stop beats any earlier scoped resume it covers: pausing everyone revokes every grant, pausing one
-    # role revokes the grants that name it (or every role). The owner grants again after this pause if needed.
-    grants = [g for g in state.get("allow") or [] if role and role not in g.get("roles", []) and "*" not in g.get("roles", [])]
-    if grants:
-        state["allow"] = grants
-    else:
-        state.pop("allow", None)
-    files.write(project, "paused.json", state)
+    with files.locked(project, "paused.lock"):
+        state = paused(project)
+        state[role or "all"] = f"{reason} ({actor}, {now().isoformat(timespec='seconds')})"
+        # A new stop beats any earlier scoped resume it covers: pausing everyone revokes every grant, pausing one
+        # role revokes the grants that name it (or every role). The owner grants again after this pause if needed.
+        grants = [g for g in state.get("allow") or [] if role and role not in g.get("roles", []) and "*" not in g.get("roles", [])]
+        if grants:
+            state["allow"] = grants
+        else:
+            state.pop("allow", None)
+        files.write(project, "paused.json", state)
     return {"paused": state}
 
 
@@ -64,22 +65,29 @@ def resume(project: Project, role: str | None, confirm: Any, task: str | None = 
 
     With ``task`` the pause stays, and only ``roles`` (default: every role) may work on that one task,
     so the owner can restart one piece of work after a stop without restarting everything.
+    The pause is read again after the owner answers, so one made while the prompt waited stays.
     """
-    state = paused(project)
     if task:
         named = roles or ["*"]
         confirm(f"While the pause holds, let {', '.join(named)} work on {task} only?")
-        state.setdefault("allow", []).append({"task": task, "roles": named, "at": now().isoformat(timespec="seconds")})
-        files.write(project, "paused.json", state)
+        with files.locked(project, "paused.lock"):
+            state = paused(project)
+            state.setdefault("allow", []).append({"task": task, "roles": named, "at": now().isoformat(timespec="seconds")})
+            files.write(project, "paused.json", state)
         return {"paused": state}
     key = role or "all"
-    if key not in state:
-        return {"paused": state, "note": f"{key} wasn't paused"}
-    confirm(f"Resume unattended runs for {key}? Paused because: {state[key]}")
-    state.pop(key)
-    if not any(k for k in state if k != "allow"):
-        state.pop("allow", None)  # nothing paused, so the scoped resumes have done their job
-    files.write(project, "paused.json", state)
+    shown = paused(project).get(key)
+    if shown is None:
+        return {"paused": paused(project), "note": f"{key} wasn't paused"}
+    confirm(f"Resume unattended runs for {key}? Paused because: {shown}")
+    with files.locked(project, "paused.lock"):
+        state = paused(project)
+        if state.get(key) != shown:  # paused again, for another reason, while the owner read the prompt
+            return {"paused": state, "note": f"{key} was paused again meanwhile; run softory resume again"}
+        state.pop(key)
+        if not any(k for k in state if k != "allow"):
+            state.pop("allow", None)  # nothing paused, so the scoped resumes have done their job
+        files.write(project, "paused.json", state)
     return {"paused": state}
 
 

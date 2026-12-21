@@ -433,25 +433,40 @@ class UnattendedTest(unittest.TestCase):
         found = json.loads(softory(self.root, "digest").stdout)
         self.assertEqual([row["key"] for row in found["urgent"]], ["budget-jade"])
 
+    def failed_starts(self, count: int | None = None) -> int:
+        counter = self.root / ".coordination/softory/failed-starts.json"
+        if count is not None:
+            counter.write_text(json.dumps({"count": count}))
+        return json.loads(counter.read_text())["count"]
+
     def test_the_runner_pauses_itself_when_runs_keep_failing_to_start(self) -> None:
-        self.approve({"run": {"roles": ["jade"], "harnesses": {"fake": ["no-such-harness-binary"]}},
-                      "models": {"jade": {"harness": "fake", "model": "m1"}}})
-        log = self.root / ".coordination/softory/runs.jsonl"
-        earlier = {"role": "gold", "started": "2026-01-01T00:00:00+00:00", "minutes": 0, "exit": 127}
-        failed = json.dumps({**earlier, "error": "Terminal didn't open"}) + "\n"
-        log.write_text(failed * 2 + json.dumps(earlier) + "\n")  # the third started, and itself exited 127
+        missing = {"run": {"roles": ["jade"], "harnesses": {"fake": ["no-such-harness-binary"]}},
+                   "models": {"jade": {"harness": "fake", "model": "m1"}}}
+        # A harness that starts ends the streak while it is still running, even if it then exits 127.
+        seen = "cat .coordination/softory/failed-starts.json > .git/seen; exit 127"
+        self.approve({**missing, "run": {"roles": ["jade"], "harnesses": {"fake": ["sh", "-c", seen]}}})
+        self.failed_starts(2)
+        ran = json.loads(softory(self.root, "run-role", "jade").stdout)
+        self.assertEqual((ran["exit"], ran.get("error")), (127, None))
+        self.assertEqual(json.loads((self.root / ".git/seen").read_text()), {"count": 0})
+        self.assertFalse((self.root / ".coordination/softory/paused.json").is_file())
+        self.approve(missing)
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend", "--title", "Sort", "--actor", "quinn")
+        softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")
         ran = json.loads(softory(self.root, "run-role", "jade").stdout)
         self.assertEqual(ran["exit"], 127)
         self.assertIn("no-such-harness-binary", ran["error"])
+        self.assertEqual(self.failed_starts(), 1)
         self.assertFalse((self.root / ".coordination/softory/paused.json").is_file())
-        log.write_text(failed * 2)
-        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend", "--title", "Sort", "--actor", "quinn")
+        self.failed_starts(2)
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend", "--title", "Find", "--actor", "quinn")
         softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")
         self.assertEqual(json.loads(softory(self.root, "run-role", "jade").stdout)["exit"], 127)
         why = json.loads(softory(self.root, "run", "--dry-run").stdout)["skipped"]["jade"]
         self.assertIn("3 runs in a row couldn't start", why)
         self.assertIn("no-such-harness-binary", why)
         self.assertIn("couldn't start", softory(self.root, "digest").stdout)
+        self.assertEqual(self.failed_starts(), 0)  # a resume starts from nothing
 
     def test_failed_starts_end_a_scoped_resume(self) -> None:
         self.approve({"run": {"roles": ["jade"], "harnesses": {"fake": ["no-such-harness-binary"]}},
@@ -459,10 +474,22 @@ class UnattendedTest(unittest.TestCase):
         softory(self.root, "pause", "--reason", "upgrade", "--actor", "sage")
         at_terminal(self.root, "resume", "--task", "TASK-1", "--roles", "jade")
         self.assertEqual(json.loads(softory(self.root, "run", "--dry-run").stdout)["started"], ["jade"])
-        failed = {"role": "gold", "started": "2026-01-01T00:00:00+00:00", "minutes": 0, "exit": 127, "error": "x"}
-        (self.root / ".coordination/softory/runs.jsonl").write_text((json.dumps(failed) + "\n") * 2)
+        self.failed_starts(2)
         self.assertEqual(json.loads(softory(self.root, "run-role", "jade").stdout)["exit"], 127)
         self.assertIn("couldn't start", json.loads(softory(self.root, "run", "--dry-run").stdout)["skipped"]["jade"])
+
+    def test_a_pause_made_while_a_resume_waits_for_its_answer_stays(self) -> None:
+        from softory import runstate
+        from softory.project import Project
+        project = Project(self.root)
+        runstate.pause(project, "jade", "review", "quinn")
+        stop = lambda _prompt: runstate.pause(project, None, "3 runs in a row couldn't start: x", "softory")  # noqa: E731
+        runstate.resume(project, "jade", stop)
+        self.assertIn("couldn't start", runstate.paused(project)["all"])
+        self.assertNotIn("jade", runstate.paused(project))
+        again = lambda _prompt: runstate.pause(project, None, "another reason", "sage")  # noqa: E731
+        self.assertIn("paused again", runstate.resume(project, None, again)["note"])
+        self.assertIn("another reason", runstate.paused(project)["all"])
 
     def test_a_task_past_its_review_cap_stops_and_goes_to_the_owner(self) -> None:
         self.approve({"task_caps": {"review_rounds": 2}})

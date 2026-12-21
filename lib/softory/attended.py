@@ -52,14 +52,16 @@ def session_name(project: Project) -> str:
 
 
 def run(project: Project, role: str, command: list[str], env: dict[str, str], out_path: Path,
-        minutes: float, finished: Callable[[], bool], outcome: dict[str, Any] | None = None) -> tuple[int, bool]:
+        minutes: float, finished: Callable[[], bool], outcome: dict[str, Any] | None = None,
+        started: Callable[[], None] | None = None) -> tuple[int, bool]:
     """Open ``command`` where the owner can see it, wait for the run to end, and return its exit code and
     whether everything it started has stopped.
 
     ``outcome["stopped"]`` says the same even when the run is interrupted and this raises.
 
     ``finished`` says whether the role has ended its session. 124 means the time limit stopped it, 129 that
-    the window closed, and 127 with ``outcome["never_ran"]`` that it never ran.
+    the window closed, and 127 with ``outcome["never_ran"]`` that it never ran. ``started`` is called once,
+    as soon as the window is seen running the script.
     """
     where = surface()
     if where is None:
@@ -98,6 +100,9 @@ def run(project: Project, role: str, command: list[str], env: dict[str, str], ou
     try:
         while code is None:
             pid = _pid(pid_file)
+            if started and (pid is not None or exit_file.is_file()):
+                started()
+                started = None
             if exit_file.is_file():
                 code = _exit_code(exit_file)  # the harness exited
             elif pid is None and time.monotonic() - began > START_WAIT:

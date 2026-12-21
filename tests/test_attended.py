@@ -71,6 +71,28 @@ class AttendedTest(unittest.TestCase):
             sorted(p.name for p in (self.root / ".coordination/softory/logs").glob("jade-*.out"))[-1]).read_text())
         self.assertEqual(json.loads(softory(self.root, "attach", env=self.env).stdout)["surface"], "tmux")
 
+    def test_a_missing_harness_counts_as_a_failed_start_and_one_that_ran_does_not(self) -> None:
+        counter = self.root / ".coordination/softory/failed-starts.json"
+        self.attended("exit 127")  # it started, and exited 127 itself
+        counter.write_text(json.dumps({"count": 2}))
+        ran = self.run_role()
+        self.assertEqual((ran["exit"], ran.get("error")), (127, None))
+        self.assertEqual(json.loads(counter.read_text()), {"count": 0})
+        path = self.root / ".git" / "charter.json"
+        settings = json.loads(path.read_text())
+        settings["run"]["attended"]["fake"] = ["no-such-harness-binary"]
+        path.write_text(json.dumps(settings))
+        self.assertTrue(at_terminal(self.root, "charter", "approve", str(path))["approved"])
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "frontend", "--title", "Sort", "--actor", "quinn")
+        softory(self.root, "feasible", "STORY-1", "--pass", "--actor", "quinn")
+        counter.write_text(json.dumps({"count": 2}))
+        ran = self.run_role()
+        self.assertEqual(ran["exit"], 127)
+        self.assertIn("no-such-harness-binary", ran["error"])
+        self.assertNotIn("jade", self.windows())  # no window was opened for it
+        skipped = json.loads(softory(self.root, "run", "--dry-run", env=self.env).stdout)["skipped"]
+        self.assertIn("couldn't start", skipped["jade"])
+
     def test_the_run_ends_when_the_role_ends_its_session(self) -> None:
         self.attended(".agents/softory/bin/softory end --actor jade; echo done; sleep 600")  # an idle chat stays open
         began = time.monotonic()
