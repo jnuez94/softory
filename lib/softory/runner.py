@@ -184,6 +184,12 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
     child: subprocess.Popen | None = None
     stopped = not watched  # an attended run says whether its window left nothing running
     failure = None  # why the harness never started, if it didn't
+    began: list[bool] = []  # filled once the harness is known to have started
+
+    def note_started() -> None:
+        began.append(True)
+        _note_start(project)
+
     env = {**_clean_env(), RUNNER_ENV: "1", SOFTORY_ROLE: role}  # sessions it starts aren't logged as manual
     if session:
         env[SESSION_ENV] = session
@@ -196,16 +202,17 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
             try:
                 code, stopped = attended.run(project, role, command, env, out_path, float(limits["minutes_per_run"]),
                                              lambda: bool(session) and _ended(coord, session), outcome,
-                                             started=lambda: _note_start(project))
+                                             started=note_started)
             finally:
                 stopped = bool(outcome.get("stopped"))  # set even when Ctrl-C cut the run short
             if outcome.get("never_ran"):  # not a harness that ran and exited 127
                 failure = "the window opened but never ran the harness"
+                _note_start(project, failure)
         else:
             with out_path.open("w", encoding="utf-8") as out:
                 child = subprocess.Popen(command, cwd=project.root, env=env, start_new_session=True,  # noqa: S603
                                          stdout=out, stdin=subprocess.DEVNULL)
-                _note_start(project)
+                note_started()
                 try:
                     code = child.wait(timeout=float(limits["minutes_per_run"]) * 60)
                 except subprocess.TimeoutExpired:
@@ -215,7 +222,10 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
                     _stop(child)
                     raise
     except (FileNotFoundError, SoftoryError) as error:  # no harness, or no window to open it in
-        code, stopped, failure = 127, True, str(error)
+        code, stopped = 127, True
+        if not began:  # an error while watching a harness that did start isn't a failed start
+            failure = str(error)
+            _note_start(project, failure)  # now, before the cleanup: another role's start may land meanwhile
         print(f"softory: {error}", file=sys.stderr)
     finally:
         if (child is not None and child.poll() is None) or not stopped:
@@ -237,8 +247,6 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
     if failure:
         row["error"] = failure
     state.append(project, "runs.jsonl", row)
-    if failure:
-        _note_start(project, failure)
     return {"ran": True, **row}
 
 
@@ -257,14 +265,20 @@ def _note_start(project: Project, error: str | None = None) -> None:
     """Count starts in a row that failed, and stop retrying a harness that can't start. The cause is the
     machine's (Terminal refused, no harness on PATH), so the next tick fails the same way and each try uses up
     a run of the role's day. A harness that starts ends the streak at once, while it is still running. The
-    pause is the ordinary one: the digest shows it with the error, and ``softory resume`` lifts it."""
-    with state.locked(project, "runs.lock"):  # roles run side by side
-        count = 0 if error is None else int(state.read(project, "failed-starts.json").get("count") or 0) + 1
-        # A scoped resume would keep retrying, so the pause is applied again, which revokes it.
-        if count >= FAILED_STARTS and (not is_paused(project, "all") or paused(project).get("allow")):
-            pause(project, None, f"{FAILED_STARTS} runs in a row couldn't start: {error}", "softory")
-            count = 0
-        state.write(project, "failed-starts.json", {"count": count}, indent=None)
+    pause is the ordinary one: the digest shows it with the error, and ``softory resume`` lifts it.
+
+    A count that can't be read or written is skipped with a warning: it never stops a run, and never leaves
+    a started harness unwatched."""
+    try:
+        with state.locked(project, "runs.lock"):  # roles run side by side
+            count = 0 if error is None else int(state.read(project, "failed-starts.json").get("count") or 0) + 1
+            # A scoped resume would keep retrying, so the pause is applied again, which revokes it.
+            if count >= FAILED_STARTS and (not is_paused(project, "all") or paused(project).get("allow")):
+                pause(project, None, f"{FAILED_STARTS} runs in a row couldn't start: {error}", "softory")
+                count = 0
+            state.write(project, "failed-starts.json", {"count": count}, indent=None)
+    except (OSError, ValueError) as problem:
+        print(f"softory: couldn't count this start: {problem}", file=sys.stderr)
 
 
 def _ended(coord: Coordination, session: str) -> bool:

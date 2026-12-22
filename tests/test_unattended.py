@@ -478,6 +478,51 @@ class UnattendedTest(unittest.TestCase):
         self.assertEqual(json.loads(softory(self.root, "run-role", "jade").stdout)["exit"], 127)
         self.assertIn("couldn't start", json.loads(softory(self.root, "run", "--dry-run").stdout)["skipped"]["jade"])
 
+    def test_a_failed_start_is_counted_before_the_cleanup_and_a_broken_count_stops_nothing(self) -> None:
+        from unittest import mock
+        from softory import runner
+        from softory.coordination import Coordination
+        from softory.project import Project
+        self.approve({"run": {"roles": ["jade"], "harnesses": {"fake": ["no-such-harness-binary"]}},
+                      "models": {"jade": {"harness": "fake", "model": "m1"}}})
+        project = Project(self.root)
+        coord = Coordination(project.coordination_bin, project.root)
+        seen: list[int] = []
+        close = runner._close_session
+
+        def closing(*args: object) -> None:
+            seen.append(self.failed_starts())  # another role's start could land here
+            close(*args)
+
+        with mock.patch.object(runner, "_close_session", closing):
+            self.assertEqual(runner.run_role(project, coord, "jade")["exit"], 127)
+        self.assertEqual(seen, [1])
+        with mock.patch.object(runner.state, "write", side_effect=OSError("disk full")):
+            runner._note_start(project)  # after a harness started: nothing raised, so it stays watched
+            runner._note_start(project, "no harness")
+        self.assertEqual(self.failed_starts(), 1)
+
+    def test_an_error_while_watching_a_started_harness_is_not_a_failed_start(self) -> None:
+        from unittest import mock
+        from softory import runner
+        from softory.coordination import Coordination
+        from softory.errors import SoftoryError
+        from softory.project import Project
+        self.approve({"run": {"mode": "attended", "roles": ["jade"], "attended": {"fake": ["sh", "-c", "true"]}},
+                      "models": {"jade": {"harness": "fake", "model": "m1"}}})
+        project = Project(self.root)
+        self.failed_starts(2)
+
+        def watched(*_args: object, started: object = None, **_more: object) -> None:
+            started()
+            raise SoftoryError("the tracker answered with something unreadable", "environment_error")
+
+        with mock.patch.object(runner.attended, "run", watched):
+            ran = runner.run_role(project, Coordination(project.coordination_bin, project.root), "jade")
+        self.assertEqual((ran["exit"], ran.get("error")), (127, None))
+        self.assertEqual(self.failed_starts(), 0)
+        self.assertFalse((self.root / ".coordination/softory/paused.json").is_file())
+
     def test_a_pause_made_while_a_resume_waits_for_its_answer_stays(self) -> None:
         from softory import runstate
         from softory.project import Project
