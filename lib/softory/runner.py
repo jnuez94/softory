@@ -11,6 +11,7 @@ the budget counts. Nothing here edits the database.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 from . import attended, procs, state
 from . import charter as charters
 from . import backups, decide, digest, feasibility, parents, perms, recovery, runprompt, sessions, usage, watch, work
-from .runstate import RUNNER_ENV, allowed_tasks, budget, is_paused, limits_for, now, state_dir
+from .runstate import RUNNER_ENV, allowed_tasks, budget, is_paused, limits_for, now, pause, paused, state_dir
 from .coordination import Coordination
 from .errors import SoftoryError
 from .project import Project
@@ -182,6 +183,13 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
     out_path = logs / f"{pid_name or role}-{started.strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}.out"  # one per run
     child: subprocess.Popen | None = None
     stopped = not watched  # an attended run says whether its window left nothing running
+    failure = None  # why the harness never started, if it didn't
+    began: list[bool] = []  # filled once the harness is known to have started
+
+    def note_started() -> None:
+        began.append(True)
+        _note_start(project)
+
     env = {**_clean_env(), RUNNER_ENV: "1", SOFTORY_ROLE: role}  # sessions it starts aren't logged as manual
     if session:
         env[SESSION_ENV] = session
@@ -189,16 +197,23 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
         if watched:  # in a window the owner can see and type into; it ends when the role ends its session
             out_path.touch()
             outcome: dict[str, Any] = {}
+            if _missing(project, command[0], env):  # the window would open, run nothing, and exit 127 like a harness
+                raise FileNotFoundError(f"{command[0]} isn't installed, or isn't on the runner's PATH")
             try:
                 code, stopped = attended.run(project, role, command, env, out_path, float(limits["minutes_per_run"]),
-                                             lambda: bool(session) and _ended(coord, session), outcome)
+                                             lambda: bool(session) and _ended(coord, session), outcome,
+                                             started=note_started)
             finally:
                 stopped = bool(outcome.get("stopped"))  # set even when Ctrl-C cut the run short
+            if outcome.get("never_ran"):  # not a harness that ran and exited 127
+                failure = "the window opened but never ran the harness"
+                _note_start(project, failure)
         else:
             with out_path.open("w", encoding="utf-8") as out:
                 child = subprocess.Popen(command, cwd=project.root, env=env, start_new_session=True,  # noqa: S603
                                          stdout=out, stdin=subprocess.DEVNULL)
                 try:
+                    note_started()  # inside the guard: an interrupt here still stops the harness
                     code = child.wait(timeout=float(limits["minutes_per_run"]) * 60)
                 except subprocess.TimeoutExpired:
                     _stop(child)
@@ -208,6 +223,9 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
                     raise
     except (FileNotFoundError, SoftoryError) as error:  # no harness, or no window to open it in
         code, stopped = 127, True
+        if not began:  # an error while watching a harness that did start isn't a failed start
+            failure = str(error)
+            _note_start(project, failure)  # now, before the cleanup: another role's start may land meanwhile
         print(f"softory: {error}", file=sys.stderr)
     finally:
         if (child is not None and child.poll() is None) or not stopped:
@@ -226,8 +244,41 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
            "prompt_chars": len(text), "reasons": reasons}
     if coord:  # what the run changed besides bookkeeping; 0 means a run that bought nothing
         row["changes"] = usage.changes_since(coord, role, cursor)
+    if failure:
+        row["error"] = failure
     state.append(project, "runs.jsonl", row)
     return {"ran": True, **row}
+
+
+#: Starts in a row, across roles, that failed before the runner pauses itself.
+FAILED_STARTS = 3
+
+
+def _missing(project: Project, name: str, env: dict[str, str]) -> bool:
+    """Whether the harness can't be found from the project root with the run's PATH, as the window would look."""
+    if os.sep in name:
+        return not os.access(project.root / name, os.X_OK)
+    return shutil.which(name, path=env.get("PATH")) is None
+
+
+def _note_start(project: Project, error: str | None = None) -> None:
+    """Count starts in a row that failed, and stop retrying a harness that can't start. The cause is the
+    machine's (Terminal refused, no harness on PATH), so the next tick fails the same way and each try uses up
+    a run of the role's day. A harness that starts ends the streak at once, while it is still running. The
+    pause is the ordinary one: the digest shows it with the error, and ``softory resume`` lifts it.
+
+    A count that can't be read or written is skipped with a warning: it never stops a run, and never leaves
+    a started harness unwatched."""
+    try:
+        with state.locked(project, "runs.lock"):  # roles run side by side
+            count = 0 if error is None else int(state.read(project, "failed-starts.json").get("count") or 0) + 1
+            # A scoped resume would keep retrying, so the pause is applied again, which revokes it.
+            if count >= FAILED_STARTS and (not is_paused(project, "all") or paused(project).get("allow")):
+                pause(project, None, f"{FAILED_STARTS} runs in a row couldn't start: {error}", "softory")
+                count = 0
+            state.write(project, "failed-starts.json", {"count": count}, indent=None)
+    except (OSError, ValueError) as problem:
+        print(f"softory: couldn't count this start: {problem}", file=sys.stderr)
 
 
 def _ended(coord: Coordination, session: str) -> bool:
