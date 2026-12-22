@@ -212,8 +212,8 @@ def _run(project: Project, charter: dict[str, Any], role: str, pick: dict[str, s
             with out_path.open("w", encoding="utf-8") as out:
                 child = subprocess.Popen(command, cwd=project.root, env=env, start_new_session=True,  # noqa: S603
                                          stdout=out, stdin=subprocess.DEVNULL)
-                note_started()
                 try:
+                    note_started()  # inside the guard: an interrupt here still stops the harness
                     code = child.wait(timeout=float(limits["minutes_per_run"]) * 60)
                 except subprocess.TimeoutExpired:
                     _stop(child)
