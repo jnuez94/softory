@@ -508,8 +508,10 @@ class UnattendedTest(unittest.TestCase):
         from softory.coordination import Coordination
         from softory.errors import SoftoryError
         from softory.project import Project
-        self.approve({"run": {"mode": "attended", "roles": ["jade"], "attended": {"fake": ["sh", "-c", "true"]}},
-                      "models": {"jade": {"harness": "fake", "model": "m1"}}})
+        done = self.approve({"run": {"mode": "attended", "roles": ["jade"], "attended": {"fake": ["sh", "-c", "true"]},
+                                     "harnesses": {"fake": ["sh", "-c", "true"]}},
+                             "models": {"jade": {"harness": "fake", "model": "m1"}}})
+        self.assertTrue(done["approved"])
         project = Project(self.root)
         self.failed_starts(2)
 
