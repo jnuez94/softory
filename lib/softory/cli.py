@@ -6,9 +6,10 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, charter, clutter, decide, external, flow, feedback, lifecycle, messages, ops, owner, prose, records, sessions, team, unattended, watch, work, workspace, worktree
+from . import __version__, calls, charter, clutter, decide, external, flow, feedback, lifecycle, messages, ops, owner, prose, records, sessions, team, unattended, watch, work, workspace, worktree
 from .coordination import Coordination
 from .errors import SoftoryError
 from .project import Project
@@ -246,10 +247,33 @@ def _actor_everywhere(parser: argparse.ArgumentParser) -> None:
                 _actor_everywhere(command)
 
 
+def _names(parser: argparse.ArgumentParser, prefix: str = "") -> list[str]:
+    """Every command as the call log names it, e.g. ``queue`` and ``standin add``."""
+    found: list[str] = []
+    for action in parser._actions:  # noqa: SLF001 - argparse keeps subcommands only here
+        if isinstance(action, argparse._SubParsersAction):  # noqa: SLF001
+            for name, command in action.choices.items():
+                found += _names(command, f"{prefix}{name} ") or [prefix + name]
+    return found
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Run the command, then note the call in the project's call log (see ``calls``)."""
     argv = sys.argv[1:] if argv is None else argv
+    called: dict[str, object] = {}
+    try:
+        called["exit"] = _run(argv, called)
+        return int(called["exit"])  # type: ignore[call-overload]
+    finally:
+        if called.get("command") not in (None, "install"):  # install runs from a softory checkout, outside a project
+            calls.note({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "version": __version__,
+                        "role": os.environ.get("SOFTORY_ROLE"), **called})
+
+
+def _run(argv: list[str], called: dict[str, object]) -> int:
     if argv[:1] in (["tracker"], ["coord"], ["all"]) and not {"-h", "--help"} & set(argv[1:2]):
         # Everything after the command belongs to the program it runs, flags included.
+        called["command"] = argv[0]
         try:
             if argv[0] == "all":
                 project = Project.find()
@@ -259,9 +283,14 @@ def main(argv: list[str] | None = None) -> int:
             runner = ops.tracker if argv[0] == "tracker" else ops.coord
             return runner(Project.find(), argv[1:])
         except SoftoryError as error:
+            called["error"] = error.code
             print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)
             return 1
     args = build_parser().parse_args(argv)
+    part = getattr(args, f"{args.command}_command", None)  # the second word of e.g. ``standin add``
+    called["command"] = f"{args.command} {part}" if part else args.command
+    if getattr(args, "actor", None):
+        called["role"] = args.actor
     if getattr(args, "role_flag", None):
         os.environ["SOFTORY_ROLE"] = args.role_flag
     try:
@@ -273,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
                 prose.check([t for v in said for t in (v if isinstance(v, list) else [v])], Project.find().role_ids())
         return _dispatch(args)
     except SoftoryError as error:
+        called["error"] = error.code
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message, "details": error.details}}, indent=2), file=sys.stderr)
         return 1
 
@@ -292,6 +322,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         # The harness's shell may have dropped the exports: use the session softory opened for the role.
         role = getattr(args, "actor", None) or os.environ.get("SOFTORY_ROLE")
         coord.session = sessions.recall(project, role, sessions.open_check(coord))
+    if args.command == "usage" and args.commands:
+        print(ops.dumps(calls.report(project, [name for name in _names(build_parser()) if name != "install"])), end="")
+        return 0
     if args.command in unattended.COMMANDS:
         return unattended.dispatch(args, project, coord)
     if args.command in records.COMMANDS:
