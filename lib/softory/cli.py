@@ -306,7 +306,7 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
     part = getattr(args, f"{args.command}_command", None)  # the second word of e.g. ``standin add``
     called["command"] = f"{args.command} {part}" if part else args.command
     # The role the command acts as, where it names one: the shell's role is only the default.
-    named = (getattr(args, "actor", None) or (args.role if args.command == "start" else None)
+    named = (getattr(args, "actor", None) or (args.role if args.command in ("start", "run-role", "workspace") else None)
              or (args.agent if args.command in ("queue", "pending", "inbox") else None))
     if named:
         called["role"] = named
@@ -320,7 +320,8 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
             if said:
                 prose.check([t for v in said for t in (v if isinstance(v, list) else [v])], Project.find().role_ids())
         code = _dispatch(args)
-        if code == 3 and args.command in ("gate", "close"):  # a unit that may not close yet is a refusal too
+        # A named unit that may not close yet is a refusal too. ``close --ready`` with nothing to close is not.
+        if code == 3 and args.command in ("gate", "close") and not getattr(args, "ready", False):
             called["error"] = "gate_failed"
         return code
     except SoftoryError as error:

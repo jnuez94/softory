@@ -7,48 +7,78 @@ counts the rows, so a command nobody calls shows up before anyone argues for rem
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
 from collections import Counter
 from typing import Any
 
-from . import state
 from .errors import SoftoryError
 from .project import Project
 
 LOG = "commands.jsonl"
 
 
+def _open(project: Project, flags: int) -> int:
+    """Open the log itself and nothing else. Each folder from the project root down is opened in turn
+    and never through a link, and the file is opened inside the last one, so no link on the way, old or
+    swapped in meanwhile, leads anywhere else. Only a plain file with one name is accepted; a pipe put
+    in its place fails at once and doesn't hold the command."""
+    folder = os.open(project.root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in project.state.relative_to(project.root).parts:
+            if flags & os.O_CREAT:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=folder)
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = below
+        handle = os.open(LOG, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=folder)
+    finally:
+        os.close(folder)
+    found = os.fstat(handle)
+    if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+        os.close(handle)
+        raise OSError(f"{LOG} is not a plain file of its own")
+    return handle
+
+
 def note(row: dict[str, Any]) -> None:
     """Add one call to the log. A call outside a project, or a log that can't be written, is skipped:
-    counting calls never changes what a command does.
-
-    The row goes only to a plain file of softory's own, in the project's real state folder. A link in
-    its place, or a folder on the way that is a link, is not followed, and a file with a second name
-    elsewhere is left alone: every command writes here, so the log must not be a way to write anywhere else."""
+    counting calls never changes what a command does. Every command writes here, so the log must not
+    be a way to write anywhere else: see ``_open``."""
     try:
-        project = Project.find()
-        folder = project.state
-        folder.mkdir(parents=True, exist_ok=True)
-        if folder.resolve() != project.root.resolve() / folder.relative_to(project.root):
-            return
-        handle = os.open(folder / LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        handle = _open(Project.find(), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
-            found = os.fstat(handle)
-            if stat.S_ISREG(found.st_mode) and found.st_nlink == 1:
-                os.write(handle, (json.dumps(row) + "\n").encode())
+            os.write(handle, (json.dumps(row) + "\n").encode())
         finally:
             os.close(handle)
     except (SoftoryError, OSError):
         pass
 
 
+def _rows(project: Project) -> list[dict[str, Any]]:
+    """The log's rows, read as carefully as they are written. A line that isn't a row is skipped."""
+    try:
+        with os.fdopen(_open(project, os.O_RDONLY), encoding="utf-8", errors="replace") as log:
+            lines = log.read().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        with contextlib.suppress(json.JSONDecodeError):
+            row = json.loads(line)
+            if isinstance(row, dict):
+                found.append(row)
+    return found
+
+
 def report(project: Project, names: list[str]) -> dict[str, Any]:
     """Calls per command since the log began, the commands in ``names`` never called, and each refusal."""
-    rows = state.rows(project, LOG)
+    rows = _rows(project)
     calls = Counter(str(row.get("command")) for row in rows)
-    errors = Counter(f"{row.get('command')}: {row['error']}" for row in rows if row.get("error"))
+    errors = Counter(f"{row.get('command')}: {row.get('error')}" for row in rows if row.get("error"))
     return {
         "since": rows[0].get("at") if rows else None,
         "calls": dict(calls.most_common()),

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import unittest
 
 from tests.helpers import git_project, install, needs_sources, softory
@@ -58,7 +60,9 @@ class CallLogTest(unittest.TestCase):
         softory(self.root, "pending", "greg", env={"SOFTORY_ROLE": "quinn"}, check=False)
         softory(self.root, "inbox", "--agent", "greg", env={"SOFTORY_ROLE": "quinn"})
         softory(self.root, "queue", env={"SOFTORY_ROLE": "quinn"})
-        self.assertEqual([row["role"] for row in self.rows()], ["greg", "greg", "greg", "greg", "quinn"])
+        softory(self.root, "pause", "--reason", "test", "--actor", "greg")  # so run-role starts nothing
+        softory(self.root, "run-role", "sage", env={"SOFTORY_ROLE": "quinn"}, check=False)
+        self.assertEqual([row["role"] for row in self.rows()], ["greg", "greg", "greg", "greg", "quinn", "greg", "sage"])
 
     def test_a_unit_that_fails_its_gate_counts_as_a_refusal(self) -> None:
         softory(self.root, "new", "story", "--title", "Ship it", "--actor", "greg")
@@ -67,6 +71,7 @@ class CallLogTest(unittest.TestCase):
         for command in ("gate", "close"):
             self.assertEqual(softory(self.root, command, "TASK-1", "--actor", "quinn", check=False).returncode, 3)
         softory(self.root, "pending", "sage", check=False)
+        self.assertEqual(softory(self.root, "close", "--ready", "--actor", "quinn", check=False).returncode, 3)
         report = json.loads(softory(self.root, "usage", "--commands").stdout)
         self.assertEqual(report["refusals"], {"gate: gate_failed": 1, "close: gate_failed": 1})
 
@@ -98,6 +103,24 @@ class CallLogTest(unittest.TestCase):
                 self.assertEqual(softory(self.root, "roles").returncode, 0)
                 self.assertEqual(target.read_text(encoding="utf-8"), before)
                 self.log.unlink()
+
+    def test_a_pipe_where_the_log_belongs_does_not_hold_the_command(self) -> None:
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(self.log)
+        result = subprocess.run([str(self.root / ".agents/softory/bin/softory"), "roles"], cwd=self.root,
+                                capture_output=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(softory(self.root, "usage", "--commands").stdout)["calls"], {})
+
+    def test_the_report_reads_only_the_log_itself_and_skips_what_is_not_a_row(self) -> None:
+        softory(self.root, "roles")
+        with self.log.open("a", encoding="utf-8") as log:
+            log.write("null\n[1]\nnot json\n")
+        self.assertEqual(json.loads(softory(self.root, "usage", "--commands").stdout)["calls"], {"roles": 1})
+        self.log.unlink()
+        (self.root / "other.jsonl").write_text(json.dumps({"command": "elsewhere"}) + "\n", encoding="utf-8")
+        self.log.symlink_to(self.root / "other.jsonl")
+        self.assertEqual(json.loads(softory(self.root, "usage", "--commands").stdout)["calls"], {})
 
     def test_a_linked_state_folder_is_not_written_through(self) -> None:
         elsewhere = self.root / "elsewhere"
