@@ -54,7 +54,8 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--send", action="store_true")
     p = sub.add_parser("schedule", help="Write a launchd job and print a cron line for the runner")
     p.add_argument("--minutes", type=int, default=5)
-    sub.add_parser("usage", help="Today's runs, minutes, tokens, and cost per role against the budget")
+    p = sub.add_parser("usage", help="Today's runs, minutes, tokens, and cost per role against the budget")
+    p.add_argument("--commands", action="store_true", help="Instead: calls per softory command, and the commands never called")
 
 
 def dispatch(args: argparse.Namespace, project: Project, coord: Coordination) -> int:

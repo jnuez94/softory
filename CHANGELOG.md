@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.17] - 2026-12-23
+
+One addition, to find the commands nobody uses.
+
+- **Softory counts which of its commands get called.** Each call adds one row to `.coordination/softory/commands.jsonl`: the time, the command (`queue`, `standin add`), the role, softory's version, the exit code and, when softory refused, the error code. No argument is kept, so no title, description or message text is in it, and the file stays on the machine like the rest of the state folder. `softory usage --commands` shows calls per command since the log began, the commands never called, and each refusal with its count. Until now only writes left a trace, in the tracker's audit log: nothing showed whether anyone ran `queue`, `inbox`, `gate` or `triage`, or which checks ever refused.
+  - `softory install` and `softory uninstall` are not counted: the project the row would go to isn't there yet, or is being removed. `softory tracker` is counted as the console starts, since the console takes the process over. For `coord`, `all` and `tracker` only the softory command is kept, not the tracker command passed through.
+  - The role is the one the command names (`--actor`, the role given to `start`, `run-role` and `workspace`, `--agent` on `queue`, `pending` and `inbox`), else `$SOFTORY_ROLE`. A `gate` or `close` of a named unit that says no counts as a refusal (`gate_failed`); an idle `pending` does not. A command that ends in an unexpected error is recorded with exit 1.
+  - A log that can't be written is skipped: counting never changes what a command does.
+  - The log is written only as a plain file in the project's own state folder. A link at its path, or a linked folder on the way, is not followed, and a pipe there doesn't hold the command. The report reads the log the same way and skips a line that isn't a row.
+  - It counts commands, not the paths inside one, and a command with no calls in one project is a lead, not proof.
+
 ## [0.6.16] - 2026-12-19
 
 One fix from Tablet's feedback notes 68, 69 and 71.

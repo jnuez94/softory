@@ -461,7 +461,7 @@ def console_claim_check(args: list[str]) -> int:
     return 0
 
 
-def tracker(project: Project, args: list[str]) -> int:
+def tracker(project: Project, args: list[str], started: Any = None) -> int:
     """Run the tracker console from the bundle, against this project's database. The console runs the
     coordination CLI itself, so it is given softory's stand-in for it (``bin/softory-coordination``), which
     applies the design wait to a claim made in the browser. An owner who set ``COORDINATION_BIN`` keeps it."""
@@ -477,6 +477,8 @@ def tracker(project: Project, args: list[str]) -> int:
         env["SOFTORY_PROJECT_ROOT"] = str(project.root)  # the claim check answers for this project, wherever it runs
     env["PYTHONPATH"] = str(project.bundle / "tracker") + os.pathsep + env.get("PYTHONPATH", "")
     os.chdir(project.root)
+    if started:  # the last thing softory can do: the console takes this process over
+        started()
     os.execvpe(sys.executable, [sys.executable, "-m", "coordination_ui", *args], env)
     return 0  # unreachable
 
