@@ -7,6 +7,7 @@ One addition, to find the commands nobody uses.
 - **Softory counts which of its commands get called.** Each call adds one row to `.coordination/softory/commands.jsonl`: the time, the command (`queue`, `standin add`), the role, softory's version, the exit code and, when softory refused, the error code. No argument is kept, so no title, description or message text is in it, and the file stays on the machine like the rest of the state folder. `softory usage --commands` shows calls per command since the log began, the commands never called, and each refusal with its count. Until now only writes left a trace, in the tracker's audit log: nothing showed whether anyone ran `queue`, `inbox`, `gate` or `triage`, or which checks ever refused.
   - `softory install` is not counted, since it runs from a softory checkout. For `coord`, `all` and `tracker` only the softory command is kept, not the tracker command passed through.
   - A log that can't be written is skipped: counting never changes what a command does.
+  - The log is written only as a plain file in the project's own state folder. A link at its path, or a linked folder on the way, is not followed.
   - It counts commands, not the paths inside one, and a command with no calls in one project is a lead, not proof.
 
 ## [0.6.16] - 2026-12-19

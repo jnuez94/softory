@@ -50,6 +50,27 @@ class CallLogTest(unittest.TestCase):
         self.log.mkdir()
         self.assertEqual(softory(self.root, "roles").returncode, 0)
 
+    def test_a_link_where_the_log_belongs_is_not_written_through(self) -> None:
+        target = self.root / "README.md"
+        before = target.read_text(encoding="utf-8")
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        for make in (self.log.symlink_to, self.log.hardlink_to):
+            with self.subTest(link=make.__name__):
+                make(target)
+                self.assertEqual(softory(self.root, "roles").returncode, 0)
+                self.assertEqual(target.read_text(encoding="utf-8"), before)
+                self.log.unlink()
+
+    def test_a_linked_state_folder_is_not_written_through(self) -> None:
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        state = self.log.parent
+        if state.exists():
+            state.rename(self.root / "moved")
+        state.symlink_to(elsewhere, target_is_directory=True)
+        self.assertEqual(softory(self.root, "roles").returncode, 0)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
