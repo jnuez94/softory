@@ -45,6 +45,44 @@ class CallLogTest(unittest.TestCase):
         self.assertNotIn("install", report["never_called"])
         self.assertEqual(list(report["refusals"].values()), [1])
 
+    def test_a_command_that_raises_still_records_its_exit(self) -> None:
+        result = softory(self.root, "new", "story", "--title", "t", "--description-file", "missing.md",
+                         "--actor", "greg", check=False)
+        self.assertIn("FileNotFoundError", result.stderr)
+        (row,) = self.rows()
+        self.assertEqual((row["command"], row["exit"]), ("new", result.returncode))
+
+    def test_the_role_is_the_one_the_command_names(self) -> None:
+        softory(self.root, "start", "greg")
+        softory(self.root, "queue", "--agent", "greg", env={"SOFTORY_ROLE": "quinn"})
+        softory(self.root, "pending", "greg", env={"SOFTORY_ROLE": "quinn"}, check=False)
+        softory(self.root, "inbox", "--agent", "greg", env={"SOFTORY_ROLE": "quinn"})
+        softory(self.root, "queue", env={"SOFTORY_ROLE": "quinn"})
+        self.assertEqual([row["role"] for row in self.rows()], ["greg", "greg", "greg", "greg", "quinn"])
+
+    def test_a_unit_that_fails_its_gate_counts_as_a_refusal(self) -> None:
+        softory(self.root, "new", "story", "--title", "Ship it", "--actor", "greg")
+        softory(self.root, "new", "task", "--parent", "STORY-1", "--lane", "infra", "--title", "Package",
+                "--actor", "quinn")
+        for command in ("gate", "close"):
+            self.assertEqual(softory(self.root, command, "TASK-1", "--actor", "quinn", check=False).returncode, 3)
+        softory(self.root, "pending", "sage", check=False)
+        report = json.loads(softory(self.root, "usage", "--commands").stdout)
+        self.assertEqual(report["refusals"], {"gate: gate_failed": 1, "close: gate_failed": 1})
+
+    def test_the_tracker_console_is_counted_once_started_or_refused(self) -> None:
+        softory(self.root, "tracker", "--help")  # softory's own help: nothing starts
+        softory(self.root, "tracker", "--version", check=False)  # the console starts, prints, and exits
+        softory(self.root, "tracker", "--db", "/tmp/another.sqlite3", check=False)
+        rows = [(row["command"], row["exit"], row.get("error")) for row in self.rows()]
+        self.assertEqual(rows, [("tracker", 0, None), ("tracker", 1, "wrong_database")])
+
+    def test_uninstall_is_not_counted(self) -> None:
+        softory(self.root, "roles")
+        softory(self.root, "uninstall")
+        self.assertEqual([row["command"] for row in self.rows()], ["roles"])
+        self.assertFalse((self.root / ".agents/softory").exists())
+
     def test_a_log_that_cannot_be_written_changes_nothing(self) -> None:
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.log.mkdir()

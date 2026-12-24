@@ -260,14 +260,24 @@ def _names(parser: argparse.ArgumentParser, prefix: str = "") -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     """Run the command, then note the call in the project's call log (see ``calls``)."""
     argv = sys.argv[1:] if argv is None else argv
-    called: dict[str, object] = {}
+    called: dict[str, object] = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "version": __version__}
     try:
         called["exit"] = _run(argv, called)
         return int(called["exit"])  # type: ignore[call-overload]
+    except BaseException:
+        called["exit"] = 1  # what Python exits with; the error itself goes on to the caller
+        raise
     finally:
-        if called.get("command") not in (None, "install"):  # install runs from a softory checkout, outside a project
-            calls.note({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "version": __version__,
-                        "role": os.environ.get("SOFTORY_ROLE"), **called})
+        _note(called)
+
+
+#: Not counted: both run where the project softory would log to isn't there (yet, or any more).
+UNCOUNTED = ("install", "uninstall")
+
+
+def _note(called: dict[str, object]) -> None:
+    if called.get("command") and called["command"] not in UNCOUNTED:
+        calls.note({"role": os.environ.get("SOFTORY_ROLE"), **called})
 
 
 def _run(argv: list[str], called: dict[str, object]) -> int:
@@ -280,8 +290,14 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
                 rows = messages.all_rows(Coordination(project.coordination_bin, project.root), argv[1:])
                 print(ops.dumps(rows), end="")
                 return 0
-            runner = ops.tracker if argv[0] == "tracker" else ops.coord
-            return runner(Project.find(), argv[1:])
+            if argv[0] == "coord":
+                return ops.coord(Project.find(), argv[1:])
+            # The console replaces this process, so the call is noted as it starts; a refusal is noted by main.
+            def started() -> None:
+                _note({**called, "exit": 0})
+                called.clear()
+
+            return ops.tracker(Project.find(), argv[1:], started=started)
         except SoftoryError as error:
             called["error"] = error.code
             print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)
@@ -289,8 +305,11 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
     args = build_parser().parse_args(argv)
     part = getattr(args, f"{args.command}_command", None)  # the second word of e.g. ``standin add``
     called["command"] = f"{args.command} {part}" if part else args.command
-    if getattr(args, "actor", None):
-        called["role"] = args.actor
+    # The role the command acts as, where it names one: the shell's role is only the default.
+    named = (getattr(args, "actor", None) or (args.role if args.command == "start" else None)
+             or (args.agent if args.command in ("queue", "pending", "inbox") else None))
+    if named:
+        called["role"] = named
     if getattr(args, "role_flag", None):
         os.environ["SOFTORY_ROLE"] = args.role_flag
     try:
@@ -300,7 +319,10 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
             said = [v for k in prose.OPTIONS for v in [getattr(args, k[2:].replace("-", "_"), None)] if v]
             if said:
                 prose.check([t for v in said for t in (v if isinstance(v, list) else [v])], Project.find().role_ids())
-        return _dispatch(args)
+        code = _dispatch(args)
+        if code == 3 and args.command in ("gate", "close"):  # a unit that may not close yet is a refusal too
+            called["error"] = "gate_failed"
+        return code
     except SoftoryError as error:
         called["error"] = error.code
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message, "details": error.details}}, indent=2), file=sys.stderr)
@@ -323,7 +345,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         role = getattr(args, "actor", None) or os.environ.get("SOFTORY_ROLE")
         coord.session = sessions.recall(project, role, sessions.open_check(coord))
     if args.command == "usage" and args.commands:
-        print(ops.dumps(calls.report(project, [name for name in _names(build_parser()) if name != "install"])), end="")
+        print(ops.dumps(calls.report(project, [name for name in _names(build_parser()) if name not in UNCOUNTED])), end="")
         return 0
     if args.command in unattended.COMMANDS:
         return unattended.dispatch(args, project, coord)
