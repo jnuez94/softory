@@ -291,6 +291,7 @@ def _run(argv: list[str], called: dict[str, object]) -> int:
                 print(ops.dumps(rows), end="")
                 return 0
             if argv[0] == "coord":
+                called["role"] = ops.named_role(argv[1:]) or os.environ.get("SOFTORY_ROLE")
                 return ops.coord(Project.find(), argv[1:])
             # The console replaces this process, so the call is noted as it starts; a refusal is noted by main.
             def started() -> None:

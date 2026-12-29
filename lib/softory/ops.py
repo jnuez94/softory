@@ -161,6 +161,11 @@ def _stale_instruction_files(project: Project) -> list[str]:
     return stale
 
 
+def named_role(args: list[str]) -> str | None:
+    """The role a passed-through coordination command names with ``--agent`` or ``--actor``."""
+    return next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)
+
+
 def coord(project: Project, args: list[str]) -> int:
     """Run the coordination CLI from the main checkout, so it finds the database
     from any worktree. Arguments pass through unchanged, except that a command naming
@@ -173,7 +178,7 @@ def coord(project: Project, args: list[str]) -> int:
     _refuse_wrong_record(project, args)
     prose.check(prose.values(args), project.role_ids())
     if "--session" not in args and not os.environ.get("COORDINATION_SESSION"):
-        role = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)
+        role = named_role(args)
         found = sessions.recall(project, role, sessions.open_check(Coordination(binary, project.root)))
         if found:
             args = ["--session", found, *args]

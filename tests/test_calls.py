@@ -7,7 +7,7 @@ import os
 import subprocess
 import unittest
 
-from tests.helpers import git_project, install, needs_sources, softory
+from tests.helpers import git_project, install, needs_sources, run, softory
 
 
 @needs_sources
@@ -19,7 +19,7 @@ class CallLogTest(unittest.TestCase):
         self.log = self.root / ".coordination/softory/commands.jsonl"
 
     def rows(self) -> list[dict]:
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line]
 
     def test_a_call_is_one_row_without_its_arguments(self) -> None:
         softory(self.root, "new", "story", "--title", "A private title", "--actor", "greg")
@@ -103,6 +103,36 @@ class CallLogTest(unittest.TestCase):
                 self.assertEqual(softory(self.root, "roles").returncode, 0)
                 self.assertEqual(target.read_text(encoding="utf-8"), before)
                 self.log.unlink()
+
+    def test_coord_records_the_role_it_names(self) -> None:
+        softory(self.root, "new", "story", "--title", "Ship it", "--actor", "greg")
+        softory(self.root, "coord", "task", "show", "STORY-1", "--actor", "greg")
+        softory(self.root, "coord", "--actor", "greg", "task", "list", "--limit", "1", env={"SOFTORY_ROLE": "quinn"})
+        softory(self.root, "coord", "task", "list", "--limit", "1", env={"SOFTORY_ROLE": "quinn"})
+        self.assertEqual([(row["command"], row["role"]) for row in self.rows()],
+                         [("new", "greg"), ("coord", "greg"), ("coord", "greg"), ("coord", "quinn")])
+
+    def test_a_log_that_git_tracks_on_this_branch_is_left_alone(self) -> None:
+        softory(self.root, "roles")
+        run(["git", "checkout", "-q", "-b", "carries-the-log"], self.root)
+        run(["git", "add", "-f", str(self.log)], self.root)
+        run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "log"], self.root)
+        before = self.log.read_text(encoding="utf-8")
+        softory(self.root, "roles")
+        self.assertEqual(self.log.read_text(encoding="utf-8"), before)
+        self.assertEqual(run(["git", "status", "--porcelain"], self.root).stdout, "")
+
+    def test_the_report_keeps_valid_calls_around_bad_rows_and_a_cut_row(self) -> None:
+        softory(self.root, "roles")
+        with self.log.open("a", encoding="utf-8") as log:
+            log.write('{}\n{"command": [], "error": "failed"}\n{"command": "x", "at": ' + "9" * 5000 + '}\n')
+            log.write(json.dumps({"command": "roles", "at": "2020-01-01T00:00:00+00:00", "error": 7}) + "\n")
+            log.write('{"at":')  # a write cut short, with no line end
+        softory(self.root, "queue", "--actor", "greg")
+        report = json.loads(softory(self.root, "usage", "--commands").stdout)
+        self.assertEqual(report["calls"], {"roles": 2, "queue": 1})
+        self.assertEqual(report["refusals"], {})
+        self.assertEqual(report["since"], "2020-01-01T00:00:00+00:00")  # the earliest call, not the first row
 
     def test_a_pipe_where_the_log_belongs_does_not_hold_the_command(self) -> None:
         self.log.parent.mkdir(parents=True, exist_ok=True)

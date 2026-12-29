@@ -14,6 +14,7 @@ import stat
 from collections import Counter
 from typing import Any
 
+from . import gitlocal
 from .errors import SoftoryError
 from .project import Project
 
@@ -44,14 +45,25 @@ def _open(project: Project, flags: int) -> int:
     return handle
 
 
+def _tracked(project: Project) -> bool:
+    """Whether git tracks the log on the branch checked out now. The installer excludes the state
+    folder, but a branch can still carry the file, and local history must not land in a commit."""
+    name = str(project.state.relative_to(project.root) / LOG)
+    return gitlocal.git(project.root, "ls-files", "--error-unmatch", "--", name).returncode == 0
+
+
 def note(row: dict[str, Any]) -> None:
     """Add one call to the log. A call outside a project, or a log that can't be written, is skipped:
     counting calls never changes what a command does. Every command writes here, so the log must not
     be a way to write anywhere else: see ``_open``."""
     try:
-        handle = _open(Project.find(), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        project = Project.find()
+        if _tracked(project):
+            return
+        handle = _open(project, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
-            os.write(handle, (json.dumps(row) + "\n").encode())
+            # One write, starting on a line of its own: a row cut short before it can't swallow this one.
+            os.write(handle, ("\n" + json.dumps(row) + "\n").encode())
         finally:
             os.close(handle)
     except (SoftoryError, OSError):
@@ -67,20 +79,24 @@ def _rows(project: Project) -> list[dict[str, Any]]:
         return []
     found = []
     for line in lines:
-        with contextlib.suppress(json.JSONDecodeError):
+        try:
             row = json.loads(line)
-            if isinstance(row, dict):
-                found.append(row)
+        except (ValueError, RecursionError):  # not JSON, or a number or nesting Python won't read
+            continue
+        if isinstance(row, dict) and isinstance(row.get("command"), str) and row["command"]:
+            found.append(row)
     return found
 
 
 def report(project: Project, names: list[str]) -> dict[str, Any]:
     """Calls per command since the log began, the commands in ``names`` never called, and each refusal."""
     rows = _rows(project)
-    calls = Counter(str(row.get("command")) for row in rows)
-    errors = Counter(f"{row.get('command')}: {row.get('error')}" for row in rows if row.get("error"))
+    calls = Counter(row["command"] for row in rows)
+    errors = Counter(f"{row['command']}: {row['error']}" for row in rows
+                     if isinstance(row.get("error"), str) and row["error"])
     return {
-        "since": rows[0].get("at") if rows else None,
+        # Rows are added as calls end, so the first row isn't always the earliest call.
+        "since": min((row["at"] for row in rows if isinstance(row.get("at"), str)), default=None),
         "calls": dict(calls.most_common()),
         "never_called": [name for name in names if name not in calls],
         "refusals": dict(errors.most_common()),
