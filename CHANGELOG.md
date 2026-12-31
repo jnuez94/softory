@@ -9,7 +9,7 @@ One addition, to find the commands nobody uses.
   - The role is the one the command names (`--actor`, the role given to `start`, `run-role` and `workspace`, `--agent` on `queue`, `pending` and `inbox`), else `$SOFTORY_ROLE`. A `gate` or `close` of a named unit that says no counts as a refusal (`gate_failed`); an idle `pending` does not. A command that ends in an unexpected error is recorded with exit 1.
   - A log that can't be written is skipped: counting never changes what a command does.
   - The log is written only as a plain file in the project's own state folder. A link at its path, or a linked folder on the way, is not followed, and a pipe there doesn't hold the command. The report reads the log the same way and skips a line that isn't a row.
-  - A log that git tracks on the branch checked out is left alone, so local history can't land in a commit. This is one `git ls-files` per command.
+  - A log that git tracks on the branch checked out is left alone, so local history can't land in a commit, and so is the log when git can't say. This is one `git ls-files` per command.
   - Each row starts on a line of its own, so a row cut short can't take the next one with it. `since` in the report is the earliest call, and `coord` records the role it names with `--actor` or `--agent`.
   - It counts commands, not the paths inside one, and a command with no calls in one project is a lead, not proof.
 

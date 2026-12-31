@@ -162,8 +162,16 @@ def _stale_instruction_files(project: Project) -> list[str]:
 
 
 def named_role(args: list[str]) -> str | None:
-    """The role a passed-through coordination command names with ``--agent`` or ``--actor``."""
-    return next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)
+    """The role a passed-through coordination command names with ``--agent`` or ``--actor``, in either
+    spelling (``--agent greg``, ``--agent=greg``). The first one named."""
+    for i, arg in enumerate(args):
+        flag, inline, value = arg.partition("=")
+        if flag in ("--agent", "--actor"):
+            if inline:
+                return value
+            if i + 1 < len(args):
+                return args[i + 1]
+    return None
 
 
 def coord(project: Project, args: list[str]) -> int:

@@ -12,6 +12,7 @@ import json
 import os
 import stat
 from collections import Counter
+from datetime import datetime
 from typing import Any
 
 from . import gitlocal
@@ -47,9 +48,10 @@ def _open(project: Project, flags: int) -> int:
 
 def _tracked(project: Project) -> bool:
     """Whether git tracks the log on the branch checked out now. The installer excludes the state
-    folder, but a branch can still carry the file, and local history must not land in a commit."""
+    folder, but a branch can still carry the file, and local history must not land in a commit.
+    Only git's own "not tracked" answer (exit 1) counts as no: a git that can't say is read as yes."""
     name = str(project.state.relative_to(project.root) / LOG)
-    return gitlocal.git(project.root, "ls-files", "--error-unmatch", "--", name).returncode == 0
+    return gitlocal.git(project.root, "ls-files", "--error-unmatch", "--", name).returncode != 1
 
 
 def note(row: dict[str, Any]) -> None:
@@ -83,9 +85,17 @@ def _rows(project: Project) -> list[dict[str, Any]]:
             row = json.loads(line)
         except (ValueError, RecursionError):  # not JSON, or a number or nesting Python won't read
             continue
-        if isinstance(row, dict) and isinstance(row.get("command"), str) and row["command"]:
+        if isinstance(row, dict) and isinstance(row.get("command"), str) and row["command"] and _is_time(row.get("at")):
             found.append(row)
     return found
+
+
+def _is_time(value: Any) -> bool:
+    """Whether ``value`` is a time as the log writes it."""
+    try:
+        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def report(project: Project, names: list[str]) -> dict[str, Any]:
@@ -96,7 +106,7 @@ def report(project: Project, names: list[str]) -> dict[str, Any]:
                      if isinstance(row.get("error"), str) and row["error"])
     return {
         # Rows are added as calls end, so the first row isn't always the earliest call.
-        "since": min((row["at"] for row in rows if isinstance(row.get("at"), str)), default=None),
+        "since": min((row["at"] for row in rows), key=datetime.fromisoformat, default=None),
         "calls": dict(calls.most_common()),
         "never_called": [name for name in names if name not in calls],
         "refusals": dict(errors.most_common()),
