@@ -161,6 +161,19 @@ def _stale_instruction_files(project: Project) -> list[str]:
     return stale
 
 
+def named_role(args: list[str]) -> str | None:
+    """The role a passed-through coordination command names with ``--agent`` or ``--actor``, in either
+    spelling (``--agent greg``, ``--agent=greg``). The first one named."""
+    for i, arg in enumerate(args):
+        flag, inline, value = arg.partition("=")
+        if flag in ("--agent", "--actor"):
+            if inline:
+                return value
+            if i + 1 < len(args):
+                return args[i + 1]
+    return None
+
+
 def coord(project: Project, args: list[str]) -> int:
     """Run the coordination CLI from the main checkout, so it finds the database
     from any worktree. Arguments pass through unchanged, except that a command naming
@@ -173,7 +186,7 @@ def coord(project: Project, args: list[str]) -> int:
     _refuse_wrong_record(project, args)
     prose.check(prose.values(args), project.role_ids())
     if "--session" not in args and not os.environ.get("COORDINATION_SESSION"):
-        role = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--agent", "--actor")), None)
+        role = named_role(args)
         found = sessions.recall(project, role, sessions.open_check(Coordination(binary, project.root)))
         if found:
             args = ["--session", found, *args]
@@ -461,7 +474,7 @@ def console_claim_check(args: list[str]) -> int:
     return 0
 
 
-def tracker(project: Project, args: list[str]) -> int:
+def tracker(project: Project, args: list[str], started: Any = None) -> int:
     """Run the tracker console from the bundle, against this project's database. The console runs the
     coordination CLI itself, so it is given softory's stand-in for it (``bin/softory-coordination``), which
     applies the design wait to a claim made in the browser. An owner who set ``COORDINATION_BIN`` keeps it."""
@@ -477,6 +490,8 @@ def tracker(project: Project, args: list[str]) -> int:
         env["SOFTORY_PROJECT_ROOT"] = str(project.root)  # the claim check answers for this project, wherever it runs
     env["PYTHONPATH"] = str(project.bundle / "tracker") + os.pathsep + env.get("PYTHONPATH", "")
     os.chdir(project.root)
+    if started:  # the last thing softory can do: the console takes this process over
+        started()
     os.execvpe(sys.executable, [sys.executable, "-m", "coordination_ui", *args], env)
     return 0  # unreachable
 
